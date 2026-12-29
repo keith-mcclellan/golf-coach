@@ -4,7 +4,8 @@ import assert from "node:assert/strict";
 const SUPABASE_URL = "https://agqjpytysbszxbidloen.supabase.co";
 const SUPABASE_ANON_KEY = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.test-anon-key.sig";
 const WEB_APP_BASE_URL = "https://example.github.io/swing-coach";
-const RESOURCE_METADATA_URL = `${SUPABASE_URL}/functions/v1/mcp/.well-known/oauth-protected-resource`;
+const RESOURCE_METADATA_URL = `${SUPABASE_URL}/functions/v1/mcp/oauth-protected-resource`;
+const LEGACY_WELL_KNOWN_METADATA_URL = `${SUPABASE_URL}/functions/v1/mcp/.well-known/oauth-protected-resource`;
 
 interface CapturedFetchCall {
   url: string;
@@ -155,37 +156,50 @@ function bytesToBase64(bytes: Uint8Array): string {
   return btoa(binary);
 }
 
-test("unauthenticated POST /mcp returns 401 with exact RFC 9728 WWW-Authenticate header", async () => {
+test("unauthenticated HEAD, GET, and POST /mcp all return 401 with exact RFC 9728 WWW-Authenticate header", async () => {
   const { handleMcpRequest } = await loadProtocolModule();
   const { jwks } = await createEs256TestKeypair();
   const { fetchImpl } = createMockFetch(jwks);
 
-  const req = new Request(`${SUPABASE_URL}/functions/v1/mcp`, {
-    method: "POST",
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: {} }),
-  });
-
-  const res = await handleMcpRequest(req, {
+  const config = {
     supabaseUrl: SUPABASE_URL,
     supabaseAnonKey: SUPABASE_ANON_KEY,
     webAppBaseUrl: WEB_APP_BASE_URL,
     fetchImpl,
-  });
+  };
 
-  assert.equal(res.status, 401);
-  assert.equal(
-    res.headers.get("www-authenticate"),
-    `Bearer resource_metadata="${RESOURCE_METADATA_URL}"`,
-  );
+  for (const method of ["HEAD", "GET", "POST"]) {
+    const req = new Request(`${SUPABASE_URL}/functions/v1/mcp`, {
+      method,
+      headers: method === "POST" ? { "content-type": "application/json" } : undefined,
+      body: method === "POST"
+        ? JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: {} })
+        : undefined,
+    });
+
+    const res = await handleMcpRequest(req, config);
+    assert.equal(res.status, 401, `Expected 401 for unauthenticated ${method} /mcp`);
+    assert.equal(
+      res.headers.get("www-authenticate"),
+      `Bearer resource_metadata="${RESOURCE_METADATA_URL}"`,
+    );
+    if (method === "HEAD") {
+      assert.equal(await res.text(), "");
+    }
+  }
 });
 
-test("GET /mcp/.well-known/oauth-protected-resource (with and without trailing slash) returns RFC 9728 metadata JSON", async () => {
+test("GET /mcp/oauth-protected-resource and legacy /.well-known path (with/without slash) return RFC 9728 metadata JSON", async () => {
   const { handleMcpRequest } = await loadProtocolModule();
   const { jwks } = await createEs256TestKeypair();
   const { fetchImpl } = createMockFetch(jwks);
 
-  for (const url of [RESOURCE_METADATA_URL, `${RESOURCE_METADATA_URL}/`]) {
+  for (const url of [
+    RESOURCE_METADATA_URL,
+    `${RESOURCE_METADATA_URL}/`,
+    LEGACY_WELL_KNOWN_METADATA_URL,
+    `${LEGACY_WELL_KNOWN_METADATA_URL}/`,
+  ]) {
     const res = await handleMcpRequest(new Request(url, { method: "GET" }), {
       supabaseUrl: SUPABASE_URL,
       supabaseAnonKey: SUPABASE_ANON_KEY,
@@ -200,10 +214,11 @@ test("GET /mcp/.well-known/oauth-protected-resource (with and without trailing s
   }
 });
 
-test("OPTIONS /mcp returns 204 with CORS headers and GET /mcp returns 405", async () => {
+test("OPTIONS /mcp returns 204 with CORS headers and authenticated GET /mcp returns 405", async () => {
   const { handleMcpRequest } = await loadProtocolModule();
-  const { jwks } = await createEs256TestKeypair();
+  const { jwks, signJwt } = await createEs256TestKeypair();
   const { fetchImpl } = createMockFetch(jwks);
+  const token = await signJwt({});
 
   const config = {
     supabaseUrl: SUPABASE_URL,
@@ -222,7 +237,10 @@ test("OPTIONS /mcp returns 204 with CORS headers and GET /mcp returns 405", asyn
   assert.match(optRes.headers.get("access-control-allow-headers") ?? "", /authorization/i);
 
   const getRes = await handleMcpRequest(
-    new Request(`${SUPABASE_URL}/functions/v1/mcp`, { method: "GET" }),
+    new Request(`${SUPABASE_URL}/functions/v1/mcp`, {
+      method: "GET",
+      headers: { authorization: `Bearer ${token}` },
+    }),
     config,
   );
   assert.equal(getRes.status, 405);

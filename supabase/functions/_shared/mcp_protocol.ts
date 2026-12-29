@@ -64,7 +64,7 @@ export interface EdgeHandlerConfig {
 
 export const CORS_HEADERS: Record<string, string> = {
   "access-control-allow-origin": "*",
-  "access-control-allow-methods": "POST, GET, OPTIONS",
+  "access-control-allow-methods": "POST, GET, HEAD, OPTIONS",
   "access-control-allow-headers":
     "authorization, apikey, content-type, mcp-session-id, mcp-protocol-version, x-keepalive-secret",
   "access-control-expose-headers": "www-authenticate, mcp-session-id",
@@ -94,15 +94,26 @@ function extractBearerToken(req: Request): string | null {
 
 function getResourceMetadataUrl(supabaseUrl: string): string {
   const base = supabaseUrl.replace(/\/+$/, "");
-  return `${base}/functions/v1/mcp/.well-known/oauth-protected-resource`;
+  return `${base}/functions/v1/mcp/oauth-protected-resource`;
 }
 
-function unauthorizedMcpResponse(supabaseUrl: string, detail: string): Response {
+function unauthorizedMcpResponse(
+  supabaseUrl: string,
+  detail: string,
+  method = "POST",
+): Response {
   const metadataUrl = getResourceMetadataUrl(supabaseUrl);
-  return jsonResponse(
-    { error: "unauthorized", error_description: detail },
-    401,
-    { "www-authenticate": `Bearer resource_metadata="${metadataUrl}"` },
+  const headers: Record<string, string> = {
+    ...CORS_HEADERS,
+    "content-type": "application/json; charset=utf-8",
+    "www-authenticate": `Bearer resource_metadata="${metadataUrl}"`,
+  };
+  if (method === "HEAD") {
+    return new Response(null, { status: 401, headers });
+  }
+  return new Response(
+    JSON.stringify({ error: "unauthorized", error_description: detail }),
+    { status: 401, headers },
   );
 }
 
@@ -170,34 +181,32 @@ export async function handleMcpRequest(
     return new Response(null, { status: 204, headers: CORS_HEADERS });
   }
 
-  // RFC 9728 Protected Resource Metadata discovery endpoint (trailing slash normalized)
+  // RFC 9728 Protected Resource Metadata discovery endpoint
+  // Matches both official Supabase Edge path (/oauth-protected-resource) and /.well-known/oauth-protected-resource
   if (
-    method === "GET" &&
-    normalizedPath.endsWith("/.well-known/oauth-protected-resource")
+    (method === "GET" || method === "HEAD") &&
+    normalizedPath.endsWith("/oauth-protected-resource")
   ) {
-    return jsonResponse({
+    const metadata = {
       resource: `${base}/functions/v1/mcp`,
       authorization_servers: [`${base}/auth/v1`],
       bearer_methods_supported: ["header"],
       scopes_supported: ["openid", "email", "profile"],
-    });
+    };
+    if (method === "HEAD") {
+      return new Response(null, {
+        status: 200,
+        headers: { ...CORS_HEADERS, "content-type": "application/json; charset=utf-8" },
+      });
+    }
+    return jsonResponse(metadata);
   }
 
-  if (method === "GET") {
-    return jsonResponse(
-      { error: "method_not_allowed", error_description: "Use POST for MCP JSON-RPC requests" },
-      405,
-      { allow: "POST, OPTIONS" },
-    );
-  }
-
-  if (method !== "POST") {
-    return jsonResponse({ error: "method_not_allowed" }, 405, { allow: "POST, OPTIONS" });
-  }
-
+  // Run OAuth Bearer challenge BEFORE method-not-allowed so HEAD/GET/POST discovery probes
+  // all receive 401 + WWW-Authenticate: Bearer resource_metadata="..." (matching @supabase/server)
   const token = extractBearerToken(req);
   if (!token) {
-    return unauthorizedMcpResponse(config.supabaseUrl, "Missing Bearer access token");
+    return unauthorizedMcpResponse(config.supabaseUrl, "Missing Bearer access token", method);
   }
 
   const now = config.now ?? Date.now;
@@ -217,9 +226,21 @@ export async function handleMcpRequest(
       if (err.status === 403) {
         return jsonResponse({ error: err.code, error_description: err.message }, 403);
       }
-      return unauthorizedMcpResponse(config.supabaseUrl, err.message);
+      return unauthorizedMcpResponse(config.supabaseUrl, err.message, method);
     }
-    return unauthorizedMcpResponse(config.supabaseUrl, "Token verification failed");
+    return unauthorizedMcpResponse(config.supabaseUrl, "Token verification failed", method);
+  }
+
+  if (method === "GET") {
+    return jsonResponse(
+      { error: "method_not_allowed", error_description: "Use POST for MCP JSON-RPC requests" },
+      405,
+      { allow: "POST, OPTIONS" },
+    );
+  }
+
+  if (method !== "POST") {
+    return jsonResponse({ error: "method_not_allowed" }, 405, { allow: "POST, OPTIONS" });
   }
 
   let rpcReq: Record<string, unknown>;
