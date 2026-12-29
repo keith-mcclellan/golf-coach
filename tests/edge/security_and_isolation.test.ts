@@ -367,6 +367,21 @@ test("P0-7: web/oauth/consent/consent.js enforces frame-busting, safe redirect v
     "Antigravity IDE",
   );
   assert.equal(consent.extractClientDisplayName({}), "MCP Client");
+
+  // Free-tier primary password sign-in & magic-link redirect sanitization
+  const html = fs.readFileSync(path.join(WEB_DIR, "oauth/consent/index.html"), "utf8");
+  assert.match(html, /autocomplete=["']username["']/i);
+  assert.match(html, /type=["']password["']/i);
+  assert.match(html, /autocomplete=["']current-password["']/i);
+  assert.match(html, /enterkeyhint=["']done["']/i);
+  assert.match(html, /id=["']toggle-password-btn["'][^>]*aria-pressed=["']false["']/i);
+
+  assert.equal(
+    consent.buildMagicLinkRedirectUrl(
+      "https://example.github.io/golf-coach/oauth/consent/?authorization_id=abc-123&access_token=leak#access_token=secret",
+    ),
+    "https://example.github.io/golf-coach/oauth/consent/?authorization_id=abc-123",
+  );
 });
 
 test("static scan: zero TODO/FIXME placeholders in supabase/, web/, and .github/", () => {

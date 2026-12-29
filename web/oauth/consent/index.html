@@ -39,10 +39,11 @@
                 id="email-input"
                 name="email"
                 type="email"
-                autocomplete="email"
+                autocomplete="username"
                 autocorrect="off"
                 autocapitalize="none"
                 spellcheck="false"
+                enterkeyhint="next"
                 required
                 aria-invalid="false"
                 aria-describedby="email-error"
@@ -51,32 +52,70 @@
             </div>
 
             <div class="field-group">
-              <label for="otp-input">One-time verification code</label>
-              <input
-                id="otp-input"
-                name="otp"
-                type="text"
-                inputmode="numeric"
-                autocomplete="one-time-code"
-                autocorrect="off"
-                autocapitalize="none"
-                spellcheck="false"
-                pattern="[0-9]{6,8}"
-                aria-invalid="false"
-                aria-describedby="otp-error"
-              />
-              <p id="otp-error" class="field-error" aria-live="polite"></p>
+              <label for="password-input">Password</label>
+              <div class="password-row">
+                <input
+                  id="password-input"
+                  name="password"
+                  type="password"
+                  autocomplete="current-password"
+                  enterkeyhint="done"
+                  required
+                  aria-invalid="false"
+                  aria-describedby="password-error"
+                />
+                <button
+                  id="toggle-password-btn"
+                  type="button"
+                  class="btn-secondary"
+                  aria-pressed="false"
+                  aria-controls="password-input"
+                >
+                  Show
+                </button>
+              </div>
+              <p id="password-error" class="field-error" aria-live="polite"></p>
             </div>
 
             <div class="button-row">
-              <button id="send-code-btn" type="button" class="btn-secondary">
-                Send Verification Code
-              </button>
-              <button id="verify-code-btn" type="submit" class="btn-primary">
-                Verify &amp; Continue
+              <button id="signin-btn" type="submit" class="btn-primary">
+                Sign In
               </button>
             </div>
           </form>
+
+          <details class="alt-signin">
+            <summary>Or sign in with an email link or code</summary>
+            <form id="otp-form" novalidate>
+              <div class="field-group">
+                <label for="otp-input">One-time verification code</label>
+                <input
+                  id="otp-input"
+                  name="otp"
+                  type="text"
+                  inputmode="numeric"
+                  autocomplete="one-time-code"
+                  autocorrect="off"
+                  autocapitalize="none"
+                  spellcheck="false"
+                  enterkeyhint="done"
+                  pattern="[0-9]{6,8}"
+                  aria-invalid="false"
+                  aria-describedby="otp-error"
+                />
+                <p id="otp-error" class="field-error" aria-live="polite"></p>
+              </div>
+
+              <div class="button-row">
+                <button id="send-code-btn" type="button" class="btn-secondary">
+                  Send Email Link / Code
+                </button>
+                <button id="verify-code-btn" type="submit" class="btn-secondary">
+                  Verify Code
+                </button>
+              </div>
+            </form>
+          </details>
         </section>
 
         <section id="consent-section" class="card" aria-labelledby="consent-heading" hidden>

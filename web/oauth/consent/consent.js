@@ -41,16 +41,31 @@ export function extractClientDisplayName(details) {
   return candidate || "MCP Client";
 }
 
+export function buildMagicLinkRedirectUrl(currentHref) {
+  const parsed = new URL(String(currentHref));
+  const clean = new URL(`${parsed.origin}${parsed.pathname}`);
+  const authId = (parsed.searchParams.get("authorization_id") || "").trim();
+  if (authId) {
+    clean.searchParams.set("authorization_id", authId);
+  }
+  return clean.toString();
+}
+
 function initConsentPage() {
   const statusBanner = document.getElementById("status-banner");
   const signinSection = document.getElementById("signin-section");
   const consentSection = document.getElementById("consent-section");
   const signinForm = document.getElementById("signin-form");
+  const otpForm = document.getElementById("otp-form");
   const consentForm = document.getElementById("consent-form");
   const emailInput = document.getElementById("email-input");
+  const passwordInput = document.getElementById("password-input");
   const otpInput = document.getElementById("otp-input");
   const emailError = document.getElementById("email-error");
+  const passwordError = document.getElementById("password-error");
   const otpError = document.getElementById("otp-error");
+  const togglePasswordBtn = document.getElementById("toggle-password-btn");
+  const signinBtn = document.getElementById("signin-btn");
   const sendCodeBtn = document.getElementById("send-code-btn");
   const verifyCodeBtn = document.getElementById("verify-code-btn");
   const approveBtn = document.getElementById("approve-btn");
@@ -110,6 +125,16 @@ function initConsentPage() {
       return false;
     }
     setFieldError(emailInput, emailError, "");
+    return true;
+  }
+
+  function validatePasswordField() {
+    if (!passwordInput) return false;
+    if (!passwordInput.value) {
+      setFieldError(passwordInput, passwordError, "Enter your password.");
+      return false;
+    }
+    setFieldError(passwordInput, passwordError, "");
     return true;
   }
 
@@ -278,9 +303,51 @@ function initConsentPage() {
     setBanner("", false);
   }
 
+  async function handlePasswordSignIn(event) {
+    event.preventDefault();
+    const emailOk = validateEmailField();
+    const passwordOk = validatePasswordField();
+    if (!emailOk || !passwordOk) {
+      setBanner("Correct the highlighted fields before signing in.", true);
+      if (!emailOk) emailInput?.focus();
+      else passwordInput?.focus();
+      return;
+    }
+    if (!ensureConfigReady()) return;
+
+    if (signinBtn) signinBtn.disabled = true;
+    try {
+      const res = await supabaseAuthFetch("/token?grant_type=password", {
+        method: "POST",
+        body: JSON.stringify({
+          email: emailInput.value.trim(),
+          password: passwordInput.value,
+        }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data.access_token) {
+        setBanner(
+          data.error_description || data.msg || "Sign in failed. Check your email and password.",
+          true,
+        );
+        return;
+      }
+      passwordInput.value = "";
+      activeAccessToken = data.access_token;
+      activeUserEmail = (data.user && data.user.email) || emailInput.value.trim();
+      sessionStorage.setItem(
+        SESSION_STORAGE_KEY,
+        JSON.stringify({ access_token: activeAccessToken, email: activeUserEmail }),
+      );
+      await loadAuthorizationDetails();
+    } finally {
+      if (signinBtn) signinBtn.disabled = false;
+    }
+  }
+
   async function handleSendCode() {
     if (!validateEmailField()) {
-      setBanner("Fix the highlighted email field before requesting a code.", true);
+      setBanner("Fix the highlighted email field before requesting an email link or code.", true);
       emailInput?.focus();
       return;
     }
@@ -288,19 +355,26 @@ function initConsentPage() {
 
     if (sendCodeBtn) sendCodeBtn.disabled = true;
     try {
-      const res = await supabaseAuthFetch("/otp", {
-        method: "POST",
-        body: JSON.stringify({
-          email: emailInput.value.trim(),
-          create_user: false,
-        }),
-      });
+      const redirectTo = buildMagicLinkRedirectUrl(window.location.href);
+      const res = await supabaseAuthFetch(
+        `/otp?redirect_to=${encodeURIComponent(redirectTo)}`,
+        {
+          method: "POST",
+          body: JSON.stringify({
+            email: emailInput.value.trim(),
+            create_user: false,
+          }),
+        },
+      );
       if (!res.ok) {
         const data = await res.json().catch(() => ({}));
-        setBanner(data.msg || data.error_description || "Unable to send verification code.", true);
+        setBanner(data.msg || data.error_description || "Unable to send sign-in email.", true);
         return;
       }
-      setBanner("Verification code sent. Enter the code from your email to continue.", false);
+      setBanner(
+        "Sign-in email sent. Click the link in your email or enter your verification code below.",
+        false,
+      );
       otpInput?.focus();
     } finally {
       if (sendCodeBtn) sendCodeBtn.disabled = false;
@@ -405,6 +479,23 @@ function initConsentPage() {
     }
   });
 
+  passwordInput?.addEventListener("blur", () => {
+    validatePasswordField();
+  });
+  passwordInput?.addEventListener("input", () => {
+    if (passwordInput.getAttribute("aria-invalid") === "true") {
+      setFieldError(passwordInput, passwordError, "");
+    }
+  });
+
+  togglePasswordBtn?.addEventListener("click", () => {
+    if (!passwordInput) return;
+    const showing = passwordInput.type === "text";
+    passwordInput.type = showing ? "password" : "text";
+    togglePasswordBtn.setAttribute("aria-pressed", showing ? "false" : "true");
+    togglePasswordBtn.textContent = showing ? "Show" : "Hide";
+  });
+
   otpInput?.addEventListener("blur", () => {
     validateOtpField(false);
   });
@@ -414,8 +505,9 @@ function initConsentPage() {
     }
   });
 
+  signinForm?.addEventListener("submit", handlePasswordSignIn);
   sendCodeBtn?.addEventListener("click", handleSendCode);
-  signinForm?.addEventListener("submit", handleVerifySubmit);
+  otpForm?.addEventListener("submit", handleVerifySubmit);
   consentForm?.addEventListener("submit", (event) => {
     event.preventDefault();
     submitConsentDecision("approve");

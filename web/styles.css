@@ -282,3 +282,33 @@ button:disabled {
   border-radius: 0 var(--radius-sm) var(--radius-sm) 0;
   font-size: 0.925rem;
 }
+
+.password-row {
+  display: flex;
+  gap: 0.5rem;
+  align-items: stretch;
+}
+
+.password-row input {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.alt-signin {
+  margin-top: 1.5rem;
+  padding-top: 1rem;
+  border-top: 1px solid var(--border);
+}
+
+.alt-signin summary {
+  display: flex;
+  align-items: center;
+  min-height: 48px;
+  font-weight: 600;
+  color: var(--text-muted);
+  cursor: pointer;
+}
+
+.alt-signin[open] summary {
+  margin-bottom: 0.75rem;
+}
