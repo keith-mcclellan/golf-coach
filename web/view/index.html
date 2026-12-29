@@ -1,0 +1,326 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'self'; script-src 'self' https://cdn.jsdelivr.net 'wasm-unsafe-eval'; style-src 'self'; img-src 'self' data: blob: https://agqjpytysbszxbidloen.supabase.co https://tmgolffiles.blob.core.windows.net; media-src 'self' blob: https://tmgolffiles.blob.core.windows.net; connect-src 'self' https://agqjpytysbszxbidloen.supabase.co https://golf-player-activities.trackmangolf.com https://tmgolffiles.blob.core.windows.net https://cdn.jsdelivr.net https://storage.googleapis.com blob: data:; worker-src 'self' blob:; form-action 'self'; object-src 'none'; base-uri 'none';"
+    />
+    <title>Client-Side GPU Visual Studio — Holistic Golf Coach</title>
+    <link rel="stylesheet" href="../styles.css" />
+    <script type="module" src="./view.js"></script>
+  </head>
+  <body>
+    <a href="#main-content" class="skip-link visually-hidden">Skip to main content</a>
+    <div class="page-shell page-shell--wide">
+      <header class="site-header">
+        <div class="header-bar">
+          <div>
+            <p class="eyebrow">Client-Side GPU Video &amp; Pose</p>
+            <h1>Client-Side GPU Visual Studio</h1>
+          </div>
+          <nav class="top-nav" aria-label="Workspace navigation">
+            <a href="../">Portal</a>
+            <a href="../matrix/">Bag Matrix</a>
+            <a href="../oauth/consent/">OAuth Consent</a>
+          </nav>
+        </div>
+        <p class="muted">
+          Auto-level indoor bay swing videos, inspect DL vs. Front FO streams, measure 3:1 tempo,
+          overlay MediaPipe GPU pose landmarks, build Before-vs-After composites, and upload
+          EXIF-free JPEG snapshots directly to your private coaching folder.
+        </p>
+      </header>
+
+      <main id="main-content">
+        <div
+          id="status-banner"
+          class="alert-region"
+          role="status"
+          aria-live="polite"
+          hidden
+        ></div>
+
+        <!-- Source Loader -->
+        <section class="card" aria-labelledby="source-heading">
+          <h2 id="source-heading">1. Load Swing Video</h2>
+          <form id="trackman-source-form" novalidate>
+            <div class="form-grid">
+              <div class="field-group">
+                <label for="trackman-input">TrackMan Share URL (?r= / ?a=) or Report UUID</label>
+                <input
+                  id="trackman-input"
+                  type="text"
+                  autocorrect="off"
+                  autocapitalize="none"
+                  spellcheck="false"
+                  enterkeyhint="go"
+                  placeholder="https://web-dynamic-reports.trackmangolf.com/?r=..."
+                />
+              </div>
+              <div class="field-group">
+                <label for="local-video-input">Or load local swing video (.mp4 / .webm)</label>
+                <input id="local-video-input" type="file" accept="video/mp4,video/webm,video/*" />
+              </div>
+            </div>
+            <div class="button-row">
+              <button id="load-trackman-btn" type="submit" class="btn-primary">
+                Fetch TrackMan Report
+              </button>
+            </div>
+          </form>
+
+          <div id="session-picker-row" class="form-grid" hidden>
+            <div class="field-group">
+              <label for="shot-select">Select TrackMan Stroke</label>
+              <select id="shot-select"></select>
+            </div>
+            <div class="field-group">
+              <label for="facility-key-input">Facility key (for bay calibration memory)</label>
+              <input
+                id="facility-key-input"
+                type="text"
+                value=""
+                placeholder="default_facility"
+                maxlength="64"
+              />
+            </div>
+            <div class="field-group">
+              <label for="bay-key-input">Bay key</label>
+              <input id="bay-key-input" type="text" value="" placeholder="bay_1" maxlength="64" />
+            </div>
+          </div>
+
+          <div class="control-toolbar" aria-label="Camera selector">
+            <div id="camera-buttons" class="control-toolbar"></div>
+            <div class="field-group field-group--inline">
+              <input id="show-rear-fo-cb" type="checkbox" />
+              <label for="show-rear-fo-cb">Show Rear FO (Duplicate)</label>
+            </div>
+            <span id="fps-badge" class="badge">60 fps</span>
+          </div>
+        </section>
+
+        <!-- Studio Stage -->
+        <section class="card" aria-labelledby="stage-heading">
+          <h2 id="stage-heading">2. Leveled Canvas, Tempo &amp; Calibration</h2>
+
+          <div class="metric-strip" aria-label="Live calibration and tempo metrics">
+            <div class="metric-box">
+              <span class="metric-box-label">Horizon Roll</span>
+              <span id="metric-roll" class="metric-box-value">0.00°</span>
+            </div>
+            <div class="metric-box">
+              <span class="metric-box-label">DL Vanishing Point</span>
+              <span id="metric-vp" class="metric-box-value">Not calibrated</span>
+            </div>
+            <div class="metric-box">
+              <span class="metric-box-label">3:1 Tempo</span>
+              <span id="metric-tempo" class="metric-box-value">Set P1 / P4 / P7</span>
+            </div>
+            <div class="metric-box">
+              <span class="metric-box-label">Pose Engine</span>
+              <span id="metric-pose" class="metric-box-value">Off</span>
+            </div>
+          </div>
+
+          <div class="studio-stage">
+            <video
+              id="source-video"
+              class="studio-video-hidden"
+              crossorigin="anonymous"
+              playsinline
+              muted
+              preload="auto"
+            ></video>
+            <canvas id="studio-canvas" class="studio-canvas" width="1280" height="720"></canvas>
+          </div>
+
+          <div class="field-group">
+            <label for="timeline-scrubber">
+              Timeline scrubber (<span id="time-readout">0.000s / Frame 0</span>)
+            </label>
+            <input id="timeline-scrubber" type="range" min="0" max="1000" value="0" step="1" />
+          </div>
+
+          <div class="control-toolbar" aria-label="Playback controls">
+            <button id="play-pause-btn" type="button" class="btn-primary">Play</button>
+            <button id="step-back-btn" type="button" class="btn-secondary">-1 Frame</button>
+            <button id="step-fwd-btn" type="button" class="btn-secondary">+1 Frame</button>
+            <button type="button" class="btn-secondary speed-btn" data-speed="0.25" aria-pressed="false">
+              0.25×
+            </button>
+            <button type="button" class="btn-secondary speed-btn" data-speed="0.5" aria-pressed="false">
+              0.5×
+            </button>
+            <button type="button" class="btn-secondary speed-btn" data-speed="1" aria-pressed="true">
+              1.0×
+            </button>
+          </div>
+
+          <div class="control-toolbar" aria-label="3:1 tempo markers">
+            <button id="set-p1-btn" type="button" class="btn-secondary">Set P1 (Address)</button>
+            <button id="set-p4-btn" type="button" class="btn-secondary">Set P4 (Top)</button>
+            <button id="set-p7-btn" type="button" class="btn-secondary">Set P7 (Impact)</button>
+            <button id="clear-tempo-btn" type="button" class="btn-secondary">Clear Tempo</button>
+          </div>
+
+          <div class="control-toolbar" aria-label="Overlays and calibration controls">
+            <button id="auto-calibrate-btn" type="button" class="btn-primary">
+              Auto-Calibrate Bay
+            </button>
+            <button id="toggle-grid-btn" type="button" class="btn-secondary" aria-pressed="true">
+              Horizon Grid
+            </button>
+            <button id="toggle-vp-btn" type="button" class="btn-secondary" aria-pressed="true">
+              DL Target VP
+            </button>
+            <button id="toggle-pose-btn" type="button" class="btn-secondary" aria-pressed="false">
+              MediaPipe GPU Pose
+            </button>
+            <button id="calibrate-roll-btn" type="button" class="btn-secondary" aria-pressed="false">
+              2-Click Horizon Level
+            </button>
+            <button id="calibrate-vp-btn" type="button" class="btn-secondary" aria-pressed="false">
+              2-Click DL Target VP
+            </button>
+            <button id="reset-calibration-btn" type="button" class="btn-danger">
+              Reset Calibration
+            </button>
+          </div>
+        </section>
+
+        <!-- Before vs After Composite -->
+        <section class="card" aria-labelledby="compare-heading">
+          <h2 id="compare-heading">3. Before-vs-After Composite</h2>
+          <p class="muted">
+            Capture two leveled frames from this session (or load a previously saved snapshot from
+            your private Supabase Storage folder) to render a 1600×720 side-by-side comparison.
+          </p>
+          <div class="control-toolbar">
+            <button id="capture-before-btn" type="button" class="btn-secondary">
+              Capture Before Frame
+            </button>
+            <button id="capture-after-btn" type="button" class="btn-secondary">
+              Capture After Frame
+            </button>
+            <button id="render-compare-btn" type="button" class="btn-primary" disabled>
+              Render Side-by-Side (1600×720)
+            </button>
+            <button id="clear-compare-btn" type="button" class="btn-secondary">
+              Clear Comparison
+            </button>
+          </div>
+
+          <div class="form-grid">
+            <div class="field-group">
+              <label for="saved-before-path-input">Load saved Before snapshot path (private Storage)</label>
+              <input
+                id="saved-before-path-input"
+                type="text"
+                autocorrect="off"
+                autocapitalize="none"
+                spellcheck="false"
+                placeholder="{user_id}/sessions/{session_id}/{shot_id}.jpg"
+              />
+            </div>
+          </div>
+          <div class="button-row">
+            <button id="load-saved-before-btn" type="button" class="btn-secondary">
+              Load Saved Before Snapshot
+            </button>
+          </div>
+
+          <div id="compare-stage" class="studio-stage" hidden>
+            <canvas id="compare-canvas" class="studio-canvas" width="1600" height="720"></canvas>
+          </div>
+        </section>
+
+        <!-- Save & Cloud Upload -->
+        <section class="card" aria-labelledby="save-heading">
+          <h2 id="save-heading">4. 1-Tap Save Snapshot (EXIF-Free JPEG q=0.90)</h2>
+          <p class="muted">
+            Canvas export produces a clean EXIF-free JPEG. Download locally anytime, or sign in to
+            upload directly to your private <code>swing-visuals</code> Storage folder and attach
+            calibration metadata to the shot record.
+          </p>
+
+          <div class="form-grid">
+            <div class="field-group">
+              <label for="target-shot-id-select">Target database Shot ID (optional)</label>
+              <select id="target-shot-id-select">
+                <option value="">Ad-hoc snapshot (new UUID)</option>
+              </select>
+            </div>
+            <div class="field-group">
+              <label for="export-source-select">Snapshot source</label>
+              <select id="export-source-select">
+                <option value="single">Current leveled studio canvas</option>
+                <option value="compare">Before-vs-After side-by-side composite</option>
+              </select>
+            </div>
+          </div>
+
+          <div class="button-row">
+            <button id="upload-snapshot-btn" type="button" class="btn-primary">
+              Save Snapshot to Coaching Folder
+            </button>
+            <button id="download-jpeg-btn" type="button" class="btn-secondary">
+              Download JPEG Locally
+            </button>
+          </div>
+
+          <details id="auth-details" class="alt-signin">
+            <summary id="auth-summary">Sign in to Supabase for private Storage upload &amp; bay profiles</summary>
+            <div id="signed-in-bar" class="header-bar" hidden>
+              <span id="view-account-label" class="badge badge--ok"></span>
+              <button id="view-signout-btn" type="button" class="btn-danger btn-compact">Sign Out</button>
+            </div>
+            <form id="view-signin-form" novalidate>
+              <div class="form-grid">
+                <div class="field-group">
+                  <label for="view-email-input">Email address</label>
+                  <input
+                    id="view-email-input"
+                    type="email"
+                    autocomplete="username"
+                    autocorrect="off"
+                    autocapitalize="none"
+                    spellcheck="false"
+                    enterkeyhint="next"
+                    required
+                  />
+                </div>
+                <div class="field-group">
+                  <label for="view-password-input">Password</label>
+                  <div class="password-row">
+                    <input
+                      id="view-password-input"
+                      type="password"
+                      autocomplete="current-password"
+                      enterkeyhint="done"
+                      required
+                    />
+                    <button
+                      id="view-toggle-password-btn"
+                      type="button"
+                      class="btn-secondary"
+                      aria-pressed="false"
+                      aria-controls="view-password-input"
+                    >
+                      Show
+                    </button>
+                  </div>
+                </div>
+              </div>
+              <div class="button-row">
+                <button id="view-signin-btn" type="submit" class="btn-primary">Sign In</button>
+              </div>
+            </form>
+          </details>
+        </section>
+      </main>
+    </div>
+  </body>
+</html>

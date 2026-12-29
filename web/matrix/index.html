@@ -1,0 +1,545 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data: blob:; connect-src 'self' https://agqjpytysbszxbidloen.supabase.co; form-action 'self'; object-src 'none'; base-uri 'none';"
+    />
+    <title>Bag Matrix &amp; Coaching Controls — Holistic Golf Coach</title>
+    <link rel="stylesheet" href="../styles.css" />
+    <script type="module" src="./matrix.js"></script>
+  </head>
+  <body>
+    <a href="#main-content" class="skip-link visually-hidden">Skip to main content</a>
+    <div class="page-shell page-shell--wide">
+      <header class="site-header">
+        <div class="header-bar">
+          <div>
+            <p class="eyebrow">Direct Web Session</p>
+            <h1>Bag Matrix &amp; Coaching Controls</h1>
+          </div>
+          <nav class="top-nav" aria-label="Workspace navigation">
+            <a href="../">Portal</a>
+            <a href="../view/">Visual Studio</a>
+            <a href="../oauth/consent/">OAuth Consent</a>
+          </nav>
+        </div>
+        <p class="muted">
+          Manage bag gapping, shot exclusions, Coach's Notebook feel cues, locked coaching focus
+          rules, and teammate sharing consent under strict PostgreSQL Row-Level Security.
+        </p>
+      </header>
+
+      <main id="main-content">
+        <div
+          id="status-banner"
+          class="alert-region"
+          role="status"
+          aria-live="polite"
+          hidden
+        ></div>
+
+        <section id="signin-section" class="card" aria-labelledby="signin-heading">
+          <h2 id="signin-heading">Sign In (Direct First-Party Session)</h2>
+          <p class="security-notice">
+            Signing in directly here issues a first-party browser JWT without a third-party OAuth
+            <code>client_id</code>, unlocking PostgreSQL RLS writes for locked focus rules and
+            teammate consent links.
+          </p>
+          <form id="signin-form" novalidate>
+            <div class="form-grid">
+              <div class="field-group">
+                <label for="email-input">Email address</label>
+                <input
+                  id="email-input"
+                  name="email"
+                  type="email"
+                  autocomplete="username"
+                  autocorrect="off"
+                  autocapitalize="none"
+                  spellcheck="false"
+                  enterkeyhint="next"
+                  required
+                  aria-invalid="false"
+                  aria-describedby="email-error"
+                />
+                <p id="email-error" class="field-error"></p>
+              </div>
+
+              <div class="field-group">
+                <label for="password-input">Password</label>
+                <div class="password-row">
+                  <input
+                    id="password-input"
+                    name="password"
+                    type="password"
+                    autocomplete="current-password"
+                    enterkeyhint="done"
+                    required
+                    aria-invalid="false"
+                    aria-describedby="password-error"
+                  />
+                  <button
+                    id="toggle-password-btn"
+                    type="button"
+                    class="btn-secondary"
+                    aria-pressed="false"
+                    aria-controls="password-input"
+                  >
+                    Show
+                  </button>
+                </div>
+                <p id="password-error" class="field-error"></p>
+              </div>
+            </div>
+            <div class="button-row">
+              <button id="signin-btn" type="submit" class="btn-primary">Sign In</button>
+            </div>
+          </form>
+        </section>
+
+        <section id="workspace-section" hidden aria-label="Coaching controls workspace">
+          <div class="card">
+            <div class="header-bar">
+              <div class="session-pill">
+                <strong id="account-email">Signed in</strong>
+                <span id="account-uid" class="badge"></span>
+              </div>
+              <div class="button-row">
+                <button id="refresh-all-btn" type="button" class="btn-secondary">Refresh Data</button>
+                <button id="signout-btn" type="button" class="btn-danger">Sign Out</button>
+              </div>
+            </div>
+          </div>
+
+          <div role="tablist" aria-label="Coaching workspace sections">
+            <button
+              id="tab-bag"
+              type="button"
+              role="tab"
+              aria-selected="true"
+              aria-controls="panel-bag"
+              tabindex="0"
+            >
+              Bag Gapping &amp; Matrix
+            </button>
+            <button
+              id="tab-exclusions"
+              type="button"
+              role="tab"
+              aria-selected="false"
+              aria-controls="panel-exclusions"
+              tabindex="-1"
+            >
+              Shot Exclusions
+            </button>
+            <button
+              id="tab-notebook"
+              type="button"
+              role="tab"
+              aria-selected="false"
+              aria-controls="panel-notebook"
+              tabindex="-1"
+            >
+              Coach's Notebook
+            </button>
+            <button
+              id="tab-focus"
+              type="button"
+              role="tab"
+              aria-selected="false"
+              aria-controls="panel-focus"
+              tabindex="-1"
+            >
+              Locked Focus Rules
+            </button>
+            <button
+              id="tab-team"
+              type="button"
+              role="tab"
+              aria-selected="false"
+              aria-controls="panel-team"
+              tabindex="-1"
+            >
+              Team Links &amp; Consent
+            </button>
+          </div>
+
+          <!-- TAB 1: Bag Gapping & Shot Matrix -->
+          <div id="panel-bag" role="tabpanel" aria-labelledby="tab-bag" class="card">
+            <h2 id="gapping-heading">Bag Gapping &amp; Shot Matrix</h2>
+            <div class="form-grid">
+              <div class="field-group">
+                <label for="gear-offset-input">Today's Gear Offset (yds)</label>
+                <input
+                  id="gear-offset-input"
+                  type="number"
+                  step="1"
+                  value="0"
+                  enterkeyhint="done"
+                />
+              </div>
+            </div>
+
+            <div id="gapping-alerts-box" class="alert-region" data-state="warn" hidden>
+              <strong>Gapping Alerts:</strong>
+              <ul id="gapping-alerts-list" class="scope-list"></ul>
+            </div>
+
+            <div class="table-wrapper" tabindex="0" role="region" aria-labelledby="gapping-table-caption">
+              <table class="data-table">
+                <caption id="gapping-table-caption">Live Bag Gapping (Excludes Misreads &amp; Pre-Revision Shots)</caption>
+                <thead>
+                  <tr>
+                    <th scope="col">Club</th>
+                    <th scope="col">Shots</th>
+                    <th scope="col">P25 Carry</th>
+                    <th scope="col">Median Carry</th>
+                    <th scope="col">P75 Carry</th>
+                    <th scope="col">Median Total</th>
+                    <th scope="col">Land Angle</th>
+                    <th scope="col">Green Holding</th>
+                  </tr>
+                </thead>
+                <tbody id="gapping-tbody"></tbody>
+              </table>
+            </div>
+
+            <h3 id="matrix-table-heading">Clubs &amp; Shot Matrix</h3>
+            <div class="table-wrapper" tabindex="0" role="region" aria-labelledby="matrix-table-heading">
+              <table class="data-table">
+                <caption>Configured Bag Matrix, Clock Positions &amp; Trajectory Windows</caption>
+                <thead>
+                  <tr>
+                    <th scope="col">Club</th>
+                    <th scope="col">Category</th>
+                    <th scope="col">Loft</th>
+                    <th scope="col">Revision Date</th>
+                    <th scope="col">Shot / Clock / Window</th>
+                    <th scope="col">Flags</th>
+                    <th scope="col">Actions</th>
+                  </tr>
+                </thead>
+                <tbody id="clubs-tbody"></tbody>
+              </table>
+            </div>
+
+            <h3 id="club-form-heading">Add or Edit Club Entry</h3>
+            <form id="club-form" novalidate>
+              <input id="club-id-input" type="hidden" value="" />
+              <div class="form-grid">
+                <div class="field-group">
+                  <label for="club-name-input">Club name</label>
+                  <input id="club-name-input" type="text" required maxlength="48" enterkeyhint="next" />
+                </div>
+                <div class="field-group">
+                  <label for="club-category-select">Club category</label>
+                  <select id="club-category-select" required>
+                    <option value="driver">driver</option>
+                    <option value="wood">wood</option>
+                    <option value="hybrid">hybrid</option>
+                    <option value="iron" selected>iron</option>
+                    <option value="wedge">wedge</option>
+                    <option value="putter">putter</option>
+                  </select>
+                </div>
+                <div class="field-group">
+                  <label for="club-loft-input">Loft (deg)</label>
+                  <input id="club-loft-input" type="number" step="0.5" min="0" max="70" />
+                </div>
+                <div class="field-group">
+                  <label for="club-rev-date-input">Equipment revision date</label>
+                  <input id="club-rev-date-input" type="date" required />
+                </div>
+                <div class="field-group">
+                  <label for="club-shot-type-input">Shot type</label>
+                  <input id="club-shot-type-input" type="text" value="stock" maxlength="48" />
+                </div>
+                <div class="field-group">
+                  <label for="club-clock-select">Clock position</label>
+                  <select id="club-clock-select">
+                    <option value="">None</option>
+                    <option value="8">8</option>
+                    <option value="9">9</option>
+                    <option value="10">10</option>
+                    <option value="11">11</option>
+                    <option value="full">full</option>
+                  </select>
+                </div>
+                <div class="field-group">
+                  <label for="club-window-select">Trajectory window</label>
+                  <select id="club-window-select">
+                    <option value="">None</option>
+                    <option value="low_runner">low_runner</option>
+                    <option value="stock_medium">stock_medium</option>
+                    <option value="high_soft">high_soft</option>
+                  </select>
+                </div>
+                <div class="field-group">
+                  <label for="club-notes-input">Equipment notes</label>
+                  <input id="club-notes-input" type="text" maxlength="240" />
+                </div>
+              </div>
+              <div class="form-grid">
+                <div class="field-group field-group--inline">
+                  <input id="club-stock-default-cb" type="checkbox" />
+                  <label for="club-stock-default-cb">Stock default shot</label>
+                </div>
+                <div class="field-group field-group--inline">
+                  <input id="club-enabled-cb" type="checkbox" checked />
+                  <label for="club-enabled-cb">Enabled in bag</label>
+                </div>
+              </div>
+              <div class="button-row">
+                <button id="save-club-btn" type="submit" class="btn-primary">Save Club Entry</button>
+                <button id="cancel-club-edit-btn" type="button" class="btn-secondary" hidden>
+                  Cancel Edit
+                </button>
+              </div>
+            </form>
+          </div>
+
+          <!-- TAB 2: Shot Exclusions -->
+          <div id="panel-exclusions" role="tabpanel" aria-labelledby="tab-exclusions" class="card" hidden="until-found">
+            <h2 id="exclusions-heading">Shot Exclusions</h2>
+            <p class="muted">
+              Mark guest swings, sensor misreads, speed training, or warm-up balls to keep your bag
+              gapping and longitudinal trends clean.
+            </p>
+            <div class="form-grid">
+              <div class="field-group">
+                <label for="shot-club-filter">Filter by club</label>
+                <select id="shot-club-filter">
+                  <option value="">All clubs</option>
+                </select>
+              </div>
+            </div>
+            <div class="table-wrapper" tabindex="0" role="region" aria-labelledby="exclusions-heading">
+              <table class="data-table">
+                <caption>Recent Shots (Up to 100 Most Recent)</caption>
+                <thead>
+                  <tr>
+                    <th scope="col">Club</th>
+                    <th scope="col">Recorded</th>
+                    <th scope="col">Carry (yds)</th>
+                    <th scope="col">Smash</th>
+                    <th scope="col">Land Angle</th>
+                    <th scope="col">Accuracy</th>
+                    <th scope="col">Exclusion Status</th>
+                  </tr>
+                </thead>
+                <tbody id="shots-tbody"></tbody>
+              </table>
+            </div>
+          </div>
+
+          <!-- TAB 3: Coach's Notebook -->
+          <div id="panel-notebook" role="tabpanel" aria-labelledby="tab-notebook" class="card" hidden="until-found">
+            <h2 id="notebook-heading">Coach's Notebook &amp; 48h Feel Cue Gate</h2>
+            <p class="muted">
+              Feel cues start in <code>testing</code> status and cannot be promoted to
+              <code>keeper_48h</code> until at least 48 hours have elapsed since
+              <code>first_tested_at</code>.
+            </p>
+
+            <form id="journal-form" novalidate>
+              <div class="form-grid">
+                <div class="field-group">
+                  <label for="journal-type-select">Entry type</label>
+                  <select id="journal-type-select" required>
+                    <option value="session_note">session_note</option>
+                    <option value="homework">homework</option>
+                    <option value="feel_cue">feel_cue</option>
+                    <option value="drill">drill</option>
+                    <option value="equipment_change">equipment_change</option>
+                    <option value="physical_note">physical_note</option>
+                  </select>
+                </div>
+                <div class="field-group">
+                  <label for="journal-club-input">Club (optional)</label>
+                  <input id="journal-club-input" type="text" maxlength="48" />
+                </div>
+                <div class="field-group">
+                  <label for="journal-status-select">Status</label>
+                  <select id="journal-status-select">
+                    <option value="active">active</option>
+                    <option value="testing">testing</option>
+                    <option value="completed">completed</option>
+                    <option value="archived">archived</option>
+                  </select>
+                </div>
+              </div>
+              <div class="field-group">
+                <label for="journal-content-input">Note or cue content</label>
+                <textarea id="journal-content-input" required maxlength="2000"></textarea>
+              </div>
+              <div class="button-row">
+                <button id="save-journal-btn" type="submit" class="btn-primary">Add Notebook Entry</button>
+              </div>
+            </form>
+
+            <div class="table-wrapper" tabindex="0" role="region" aria-labelledby="journal-table-caption">
+              <table class="data-table">
+                <caption id="journal-table-caption">Coaching Journal Entries</caption>
+                <thead>
+                  <tr>
+                    <th scope="col">Type</th>
+                    <th scope="col">Club</th>
+                    <th scope="col">Content</th>
+                    <th scope="col">Status</th>
+                    <th scope="col">48h Retention Gate</th>
+                    <th scope="col">Action</th>
+                  </tr>
+                </thead>
+                <tbody id="journal-tbody"></tbody>
+              </table>
+            </div>
+          </div>
+
+          <!-- TAB 4: Locked Focus Rules -->
+          <div id="panel-focus" role="tabpanel" aria-labelledby="tab-focus" class="card" hidden="until-found">
+            <h2 id="focus-heading">Locked Focus Rules (Web-Session Only)</h2>
+            <p class="security-notice">
+              Security boundary: Third-party MCP OAuth clients are strictly blocked by PostgreSQL
+              RLS and database triggers from modifying <code>coaching_arcs.focus_rules_json</code>.
+              Changes here take effect immediately for your next coaching conversation.
+            </p>
+
+            <div class="field-group">
+              <label for="arc-select">Coaching arc</label>
+              <select id="arc-select"></select>
+            </div>
+
+            <form id="focus-rules-form" novalidate>
+              <div class="form-grid">
+                <div class="field-group">
+                  <label for="focus-max-cues-input">Max simultaneous cues (1–5)</label>
+                  <input id="focus-max-cues-input" type="number" min="1" max="5" step="1" value="2" required />
+                </div>
+                <div class="field-group">
+                  <label for="focus-drill-input">Locked drill focus</label>
+                  <input id="focus-drill-input" type="text" maxlength="240" />
+                </div>
+              </div>
+              <div class="field-group">
+                <label for="focus-banned-input">Banned topics (comma-separated)</label>
+                <input id="focus-banned-input" type="text" maxlength="400" />
+              </div>
+              <div class="field-group">
+                <label for="focus-notes-input">Coach override notes</label>
+                <textarea id="focus-notes-input" maxlength="600"></textarea>
+              </div>
+              <div class="button-row">
+                <button id="save-focus-rules-btn" type="submit" class="btn-primary">
+                  Save Locked Focus Rules
+                </button>
+              </div>
+            </form>
+          </div>
+
+          <!-- TAB 5: Team Links & Consent -->
+          <div id="panel-team" role="tabpanel" aria-labelledby="tab-team" class="card" hidden="until-found">
+            <h2 id="team-heading">Team Links &amp; Teammate Consent</h2>
+            <p class="security-notice">
+              Teammate sharing is strictly <code>aggregated_stats_only</code> (numeric club rollups
+              only; zero videos, bay names, or timestamps). Registered golfer links start
+              <code>pending</code> until explicitly approved by the invited golfer from their own
+              first-party browser session.
+            </p>
+
+            <h3 id="incoming-team-heading">Incoming Consent Requests</h3>
+            <div class="table-wrapper" tabindex="0" role="region" aria-labelledby="incoming-team-heading">
+              <table class="data-table">
+                <caption>Invitations Where You Are the Invited Teammate</caption>
+                <thead>
+                  <tr>
+                    <th scope="col">Owner User ID</th>
+                    <th scope="col">Label</th>
+                    <th scope="col">Scope</th>
+                    <th scope="col">Status</th>
+                    <th scope="col">Consent Action</th>
+                  </tr>
+                </thead>
+                <tbody id="incoming-team-tbody"></tbody>
+              </table>
+            </div>
+
+            <h3 id="outgoing-team-heading">Your Outgoing &amp; External Partner Links</h3>
+            <div class="table-wrapper" tabindex="0" role="region" aria-labelledby="outgoing-team-heading">
+              <table class="data-table">
+                <caption>Registered Invites &amp; Offline External Partners</caption>
+                <thead>
+                  <tr>
+                    <th scope="col">Label</th>
+                    <th scope="col">Link Type</th>
+                    <th scope="col">Partner / Summary</th>
+                    <th scope="col">Status</th>
+                    <th scope="col">Actions</th>
+                  </tr>
+                </thead>
+                <tbody id="outgoing-team-tbody"></tbody>
+              </table>
+            </div>
+
+            <h3 id="team-form-heading">Add Teammate Invite or External Partner</h3>
+            <form id="team-form" novalidate>
+              <input id="team-edit-id-input" type="hidden" value="" />
+              <div class="form-grid">
+                <div class="field-group">
+                  <label for="team-mode-select">Partner mode</label>
+                  <select id="team-mode-select">
+                    <option value="user_invite">Registered Golfer UUID (Pending Approval)</option>
+                    <option value="external_partner">External Partner (Offline Numeric JSON)</option>
+                  </select>
+                </div>
+                <div class="field-group">
+                  <label for="team-label-input">Teammate label</label>
+                  <input id="team-label-input" type="text" maxlength="80" />
+                </div>
+              </div>
+
+              <div id="team-uuid-group" class="field-group">
+                <label for="team-uuid-input">Teammate User UUID</label>
+                <input
+                  id="team-uuid-input"
+                  type="text"
+                  autocorrect="off"
+                  autocapitalize="none"
+                  spellcheck="false"
+                  placeholder="00000000-0000-4000-8000-000000000000"
+                />
+              </div>
+
+              <div id="team-stats-group" class="field-group" hidden>
+                <label for="team-stats-input">Imported numeric club stats JSON</label>
+                <textarea
+                  id="team-stats-input"
+                  spellcheck="false"
+                  placeholder='{"Driver": {"median_carry_yds": 250}, "7 Iron": {"median_carry_yds": 162}}'
+                ></textarea>
+              </div>
+
+              <div class="button-row">
+                <button id="save-team-btn" type="submit" class="btn-primary">Save Team Link</button>
+                <button id="cancel-team-edit-btn" type="button" class="btn-secondary" hidden>
+                  Cancel Edit
+                </button>
+              </div>
+            </form>
+          </div>
+        </section>
+      </main>
+    </div>
+
+    <dialog id="confirm-dialog" aria-labelledby="confirm-dialog-title">
+      <h1 id="confirm-dialog-title">Confirm Action</h1>
+      <p id="confirm-dialog-message"></p>
+      <div class="button-row">
+        <button id="confirm-cancel-btn" type="button" class="btn-secondary" autofocus>Cancel</button>
+        <button id="confirm-proceed-btn" type="button" class="btn-danger">Confirm</button>
+      </div>
+    </dialog>
+  </body>
+</html>

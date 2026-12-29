@@ -25,8 +25,17 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Run Edge MCP, Security, and SQL Migration Test Suites
-        run: node --test tests/edge/*.test.ts tests/sql/*.test.ts
+      - name: Run Edge MCP, Security, SQL Migration, and Web Test Suites
+        run: node --test tests/edge/*.test.ts tests/sql/*.test.ts tests/web/*.test.mjs
+
+      - name: Verify Static Web JS Syntax
+        run: |
+          for file in web/config.js web/oauth/consent/consent.js web/matrix/matrix.js web/view/calibration.js web/view/view.js; do
+            node --check "$file"
+          done
+
+      - name: Run Python CLI Unit Tests
+        run: python3 -m unittest discover -s tests/python -v
 
       - name: Verify Python CLI Syntax
-        run: python3 -m py_compile tools/export_trackman_player_data.py
+        run: python3 -m py_compile tools/*.py

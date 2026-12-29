@@ -45,6 +45,7 @@ import statistics
 import sys
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from collections import defaultdict
 from typing import Any
@@ -57,6 +58,40 @@ M_TO_YD = 1.0936132983377
 M_TO_FT = 3.2808398950131
 M_TO_IN = 39.370078740157
 M_TO_MM = 1000.0
+
+UUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$", re.IGNORECASE)
+
+# Canonical measurement_json keys accepted by Supabase /functions/v1/batch-import
+ALLOWED_BATCH_MEASUREMENT_KEYS = frozenset(
+    {
+        "carry_yds",
+        "total_yds",
+        "club_speed_mph",
+        "ball_speed_mph",
+        "smash_factor",
+        "spin_rate_rpm",
+        "launch_angle_deg",
+        "land_angle_deg",
+        "attack_angle_deg",
+        "club_path_deg",
+        "face_angle_deg",
+        "face_to_path_deg",
+        "carry_side_yds",
+        "total_side_yds",
+        "curve_yds",
+        "max_height_ft",
+        "impact_offset_mm",
+        "impact_height_mm",
+        "low_point_distance_in",
+        "strokes_gained",
+    }
+)
+
+MAX_BATCH_ROUNDS = 50
+MAX_SHOTS_PER_ROUND = 200
+MAX_BATCH_SESSIONS = 50
+MAX_SHOTS_PER_SESSION = 250
+MAX_BATCH_BYTES = 4_000_000  # Strict margin under 5 MB Edge Function cap
 
 # Strictly positive physical fields where TrackMan occasionally writes -1.0 / 0 sentinels
 POSITIVE_ONLY_FIELDS = {
@@ -528,6 +563,8 @@ def normalize_token(raw: str) -> str:
 
 class NoRedirectHandler(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if fp is not None:
+            fp.close()
         raise TrackManGraphQLError(f"Refused unexpected HTTP {code} redirect to protect Bearer token.")
 
 
@@ -1038,9 +1075,11 @@ def export_player_data(
                         }
                     )
                 if shots_out:
+                    report_uuid = _extract_uuid_from_report_link(node.get("reportLink"))
                     practice_sessions.append(
                         {
                             "id": node.get("id") or item["id"],
+                            "report_uuid": report_uuid,
                             "type": node.get("__typename") or item.get("__typename"),
                             "kind": node.get("kind") or item.get("kind"),
                             "time": node.get("time") or item.get("time"),
@@ -1079,6 +1118,456 @@ def export_player_data(
     }
 
 
+# =============================================================================
+# Supabase Edge /functions/v1/batch-import Payload Builders & Push Client
+# =============================================================================
+
+
+def _extract_uuid_from_report_link(raw: Any) -> str | None:
+    """Extract only a bare canonical UUID from a TrackMan report UUID or share link."""
+    if not isinstance(raw, str):
+        return None
+    trimmed = raw.strip()
+    if not trimmed:
+        return None
+    if UUID_RE.fullmatch(trimmed):
+        return trimmed.lower()
+    try:
+        parsed = urllib.parse.urlparse(trimmed)
+        qs = urllib.parse.parse_qs(parsed.query)
+        for key in ("r", "a"):
+            if key in qs and qs[key]:
+                cand = qs[key][0].strip()
+                if UUID_RE.fullmatch(cand):
+                    return cand.lower()
+    except ValueError:
+        return None
+    return None
+
+
+def _clean_non_negative_num(val: Any) -> float | None:
+    num = clean_num(val, positive_only=False)
+    if num is None or num < 0.0:
+        return None
+    return round(num, 2)
+
+
+def sanitize_batch_measurement(raw: dict[str, Any] | None) -> dict[str, Any]:
+    """Map export measurement metrics to the strict /batch-import whitelist."""
+    if not isinstance(raw, dict):
+        return {}
+    out: dict[str, Any] = {}
+
+    for key in ALLOWED_BATCH_MEASUREMENT_KEYS:
+        if key in raw:
+            val = clean_num(raw.get(key))
+            if val is not None:
+                out[key] = round(val, 3) if key == "smash_factor" else round(val, 2)
+
+    # Map imperial export field names/units into canonical /batch-import keys when absent
+    if "land_angle_deg" not in out:
+        la = clean_num(raw.get("landing_angle_deg"))
+        if la is not None:
+            out["land_angle_deg"] = round(la, 2)
+
+    for src_ft, dst_yds in (
+        ("carry_side_ft", "carry_side_yds"),
+        ("total_side_ft", "total_side_yds"),
+        ("curve_ft", "curve_yds"),
+    ):
+        if dst_yds not in out:
+            ft_val = clean_num(raw.get(src_ft))
+            if ft_val is not None:
+                out[dst_yds] = round(ft_val / 3.0, 2)
+
+    if "low_point_distance_in" not in out:
+        lp = clean_num(raw.get("low_point_in"))
+        if lp is not None:
+            out["low_point_distance_in"] = round(lp, 2)
+
+    return out
+
+
+def _normalize_round_played_at(rd: dict[str, Any]) -> str | None:
+    for key in ("played_at", "started_at"):
+        val = rd.get(key)
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+    date_str = rd.get("date")
+    if isinstance(date_str, str) and re.fullmatch(r"\d{4}-\d{2}-\d{2}", date_str.strip()):
+        return f"{date_str.strip()}T12:00:00Z"
+    return None
+
+
+def build_batch_import_round_payloads(
+    export_data: dict[str, Any],
+    max_rounds_per_batch: int = 25,
+    max_shots_per_round: int = MAX_SHOTS_PER_ROUND,
+    max_batch_bytes: int = MAX_BATCH_BYTES,
+) -> list[dict[str, Any]]:
+    """Transform export_data['virtual_rounds'] into /batch-import `trackman_rounds` payloads."""
+    raw_rounds = export_data.get("virtual_rounds") if isinstance(export_data, dict) else None
+    if not isinstance(raw_rounds, list) or not raw_rounds:
+        return []
+
+    rounds_limit = min(max(1, int(max_rounds_per_batch)), MAX_BATCH_ROUNDS)
+    shots_limit = min(max(1, int(max_shots_per_round)), MAX_SHOTS_PER_ROUND)
+    byte_limit = min(max(1024, int(max_batch_bytes)), MAX_BATCH_BYTES)
+
+    normalized_rounds: list[dict[str, Any]] = []
+    for rd in raw_rounds:
+        if not isinstance(rd, dict):
+            continue
+        course_name = sanitize_text(rd.get("course") or rd.get("course_name"), 120)
+        if not course_name:
+            continue
+
+        raw_ext_id = rd.get("id") or rd.get("external_round_id")
+        external_round_id = sanitize_text(raw_ext_id, 80) if raw_ext_id else None
+        tee_name = sanitize_text(rd.get("tee_name"), 48)
+        env_context = "outdoor_grass" if rd.get("env_context") == "outdoor_grass" else "indoor_mat"
+        raw_gross = rd.get("gross_score")
+        gross_score = raw_gross if isinstance(raw_gross, int) and not isinstance(raw_gross, bool) else None
+        played_at = _normalize_round_played_at(rd)
+
+        flat_shots: list[dict[str, Any]] = []
+        holes = rd.get("holes")
+        if isinstance(holes, list) and holes:
+            for hole in holes:
+                if not isinstance(hole, dict):
+                    continue
+                hole_no = hole.get("hole") if hole.get("hole") is not None else hole.get("hole_no")
+                if not isinstance(hole_no, int) or isinstance(hole_no, bool) or not (1 <= hole_no <= 18):
+                    continue
+                hole_shots = hole.get("shots") or []
+                hole_gimme = hole.get("gimme_given") is True
+                hole_dist = _clean_non_negative_num(hole.get("distance_yds"))
+
+                for idx, sh in enumerate(hole_shots):
+                    if len(flat_shots) >= shots_limit:
+                        break
+                    if not isinstance(sh, dict):
+                        continue
+                    shot_no = sh.get("shot_number") if sh.get("shot_number") is not None else idx + 1
+                    if not isinstance(shot_no, int) or isinstance(shot_no, bool) or shot_no < 1:
+                        shot_no = idx + 1
+
+                    metrics = sh.get("metrics") if isinstance(sh.get("metrics"), dict) else {}
+                    start_dist = _clean_non_negative_num(metrics.get("target_distance_yds"))
+                    if start_dist is None:
+                        if idx == 0:
+                            start_dist = hole_dist
+                        else:
+                            prev = hole_shots[idx - 1]
+                            if isinstance(prev, dict) and (prev.get("penalty_strokes") or 0) == 0:
+                                prev_m = prev.get("metrics") if isinstance(prev.get("metrics"), dict) else {}
+                                start_dist = _clean_non_negative_num(prev_m.get("distance_from_pin_yds"))
+
+                    end_dist = _clean_non_negative_num(metrics.get("distance_from_pin_yds"))
+                    pen = sh.get("penalty_strokes")
+                    penalty_strokes = pen if isinstance(pen, int) and not isinstance(pen, bool) and pen >= 0 else 0
+                    is_last_shot = idx == len(hole_shots) - 1
+                    gimme_given = sh.get("gimme_given") is True or (hole_gimme and is_last_shot)
+                    reduced_accuracy = sh.get("reduced_accuracy") is True or metrics.get("reduced_accuracy") is True
+
+                    flat_shots.append(
+                        {
+                            "hole_no": hole_no,
+                            "shot_no": shot_no,
+                            "club": sanitize_text(sh.get("club") or "Unknown", 48) or "Unknown",
+                            "start_dist_yds": start_dist,
+                            "end_dist_yds": end_dist,
+                            "start_lie": sanitize_text(sh.get("launch_lie") or sh.get("start_lie") or "fairway", 32)
+                            or "fairway",
+                            "end_lie": sanitize_text(sh.get("final_lie") or sh.get("end_lie") or "fairway", 32)
+                            or "fairway",
+                            "penalty_strokes": penalty_strokes,
+                            "gimme_given": gimme_given,
+                            "reduced_accuracy": reduced_accuracy,
+                            "measurement_json": sanitize_batch_measurement(metrics),
+                        }
+                    )
+                if len(flat_shots) >= shots_limit:
+                    break
+        elif isinstance(rd.get("shots"), list):
+            for sh in rd["shots"][:shots_limit]:
+                if not isinstance(sh, dict):
+                    continue
+                hole_no = sh.get("hole_no")
+                shot_no = sh.get("shot_no")
+                if (
+                    not isinstance(hole_no, int)
+                    or isinstance(hole_no, bool)
+                    or not (1 <= hole_no <= 18)
+                    or not isinstance(shot_no, int)
+                    or isinstance(shot_no, bool)
+                    or shot_no < 1
+                ):
+                    continue
+                pen = sh.get("penalty_strokes")
+                flat_shots.append(
+                    {
+                        "hole_no": hole_no,
+                        "shot_no": shot_no,
+                        "club": sanitize_text(sh.get("club") or "Unknown", 48) or "Unknown",
+                        "start_dist_yds": _clean_non_negative_num(sh.get("start_dist_yds")),
+                        "end_dist_yds": _clean_non_negative_num(sh.get("end_dist_yds")),
+                        "start_lie": sanitize_text(sh.get("start_lie") or "fairway", 32) or "fairway",
+                        "end_lie": sanitize_text(sh.get("end_lie") or "fairway", 32) or "fairway",
+                        "penalty_strokes": pen if isinstance(pen, int) and not isinstance(pen, bool) and pen >= 0 else 0,
+                        "gimme_given": sh.get("gimme_given") is True,
+                        "reduced_accuracy": sh.get("reduced_accuracy") is True,
+                        "measurement_json": sanitize_batch_measurement(sh.get("measurement_json")),
+                    }
+                )
+
+        normalized_rounds.append(
+            {
+                "external_round_id": external_round_id,
+                "course_name": course_name,
+                "tee_name": tee_name,
+                "env_context": env_context,
+                "gross_score": gross_score,
+                "played_at": played_at,
+                "shots": flat_shots,
+            }
+        )
+
+    if not normalized_rounds:
+        return []
+
+    payloads: list[dict[str, Any]] = []
+    cur_batch: list[dict[str, Any]] = []
+
+    def make_payload(items: list[dict[str, Any]]) -> dict[str, Any]:
+        return {"import_type": "trackman_rounds", "rounds": items}
+
+    for item in normalized_rounds:
+        candidate = cur_batch + [item]
+        size_bytes = len(json.dumps(make_payload(candidate), ensure_ascii=False).encode("utf-8"))
+        if cur_batch and (len(candidate) > rounds_limit or size_bytes >= byte_limit):
+            payloads.append(make_payload(cur_batch))
+            cur_batch = [item]
+        else:
+            cur_batch = candidate
+
+    if cur_batch:
+        payloads.append(make_payload(cur_batch))
+    return payloads
+
+
+def _normalize_practice_shot_for_batch(sh: dict[str, Any]) -> dict[str, Any]:
+    """Flatten a TrackMan practice shot into canonical /batch-import `trackman_practice` columns."""
+    metrics = sh.get("metrics") if isinstance(sh.get("metrics"), dict) else {}
+
+    def lookup(key: str) -> Any:
+        if key in metrics and metrics[key] is not None:
+            return metrics[key]
+        return sh.get(key)
+
+    def get_num(keys: tuple[str, ...], *, positive_only: bool = False, digits: int = 2) -> float | None:
+        for key in keys:
+            val = clean_num(lookup(key), positive_only=positive_only)
+            if val is not None:
+                return round(val, digits)
+        return None
+
+    shot_time = sh.get("time") or sh.get("shot_time")
+    flat: dict[str, Any] = {
+        "shot_time": shot_time.strip() if isinstance(shot_time, str) and shot_time.strip() else None,
+        "club_name": sanitize_text(sh.get("club") or sh.get("club_name") or "Unknown", 48) or "Unknown",
+        "reduced_accuracy": sh.get("reduced_accuracy") is True or metrics.get("reduced_accuracy") is True,
+    }
+
+    positive_specs: tuple[tuple[str, tuple[str, ...], int], ...] = (
+        ("carry_yds", ("carry_yds",), 2),
+        ("total_yds", ("total_yds",), 2),
+        ("club_speed_mph", ("club_speed_mph",), 2),
+        ("ball_speed_mph", ("ball_speed_mph",), 2),
+        ("smash_factor", ("smash_factor",), 3),
+        ("spin_rate_rpm", ("spin_rate_rpm",), 2),
+        ("land_angle_deg", ("land_angle_deg", "landing_angle_deg"), 2),
+    )
+    for dst, src_keys, digits in positive_specs:
+        val = get_num(src_keys, positive_only=True, digits=digits)
+        if val is not None:
+            flat[dst] = val
+
+    signed_specs: tuple[tuple[str, tuple[str, ...]], ...] = (
+        ("launch_angle_deg", ("launch_angle_deg",)),
+        ("attack_angle_deg", ("attack_angle_deg",)),
+        ("club_path_deg", ("club_path_deg",)),
+        ("face_angle_deg", ("face_angle_deg",)),
+        ("face_to_path_deg", ("face_to_path_deg",)),
+        ("impact_offset_mm", ("impact_offset_mm",)),
+        ("impact_height_mm", ("impact_height_mm",)),
+        ("low_point_distance_in", ("low_point_distance_in", "low_point_in")),
+    )
+    for dst, src_keys in signed_specs:
+        val = get_num(src_keys, positive_only=False, digits=2)
+        if val is not None:
+            flat[dst] = val
+
+    carry_side_yds = get_num(("carry_side_yds",), positive_only=False, digits=2)
+    if carry_side_yds is None:
+        carry_side_ft = clean_num(lookup("carry_side_ft"), positive_only=False)
+        if carry_side_ft is not None:
+            carry_side_yds = round(carry_side_ft / 3.0, 2)
+    if carry_side_yds is not None:
+        flat["carry_side_yds"] = carry_side_yds
+
+    tempo_3_to_1 = get_num(("tempo_3_to_1", "tempo"), positive_only=True, digits=2)
+    if tempo_3_to_1 is None:
+        bs_s = clean_num(lookup("backswing_time_s"), positive_only=True)
+        fs_s = clean_num(lookup("forwardswing_time_s"), positive_only=True)
+        if bs_s is not None and fs_s is not None:
+            tempo_3_to_1 = round(bs_s / fs_s, 2)
+    if tempo_3_to_1 is not None:
+        flat["tempo_3_to_1"] = tempo_3_to_1
+
+    return flat
+
+
+def build_batch_import_practice_payloads(
+    export_data: dict[str, Any],
+    max_sessions_per_batch: int = 20,
+    max_shots_per_session: int = MAX_SHOTS_PER_SESSION,
+    max_batch_bytes: int = MAX_BATCH_BYTES,
+) -> list[dict[str, Any]]:
+    """Transform export_data['practice_sessions'] into /batch-import `trackman_practice` payloads."""
+    raw_sessions = export_data.get("practice_sessions") if isinstance(export_data, dict) else None
+    if not isinstance(raw_sessions, list) or not raw_sessions:
+        return []
+
+    sessions_limit = min(max(1, int(max_sessions_per_batch)), MAX_BATCH_SESSIONS)
+    shots_limit = min(max(1, int(max_shots_per_session)), MAX_SHOTS_PER_SESSION)
+    byte_limit = min(max(1024, int(max_batch_bytes)), MAX_BATCH_BYTES)
+
+    normalized_sessions: list[dict[str, Any]] = []
+    for sess in raw_sessions:
+        if not isinstance(sess, dict):
+            continue
+        raw_shots = sess.get("shots")
+        if not isinstance(raw_shots, list) or not raw_shots:
+            continue
+
+        shots_out: list[dict[str, Any]] = [
+            _normalize_practice_shot_for_batch(sh)
+            for sh in raw_shots[:shots_limit]
+            if isinstance(sh, dict)
+        ]
+        if not shots_out:
+            continue
+
+        raw_ext_id = sess.get("id") or sess.get("external_session_id")
+        external_session_id = sanitize_text(raw_ext_id, 80) if raw_ext_id else None
+        report_uuid = _extract_uuid_from_report_link(sess.get("report_uuid") or sess.get("report_link"))
+        raw_started = sess.get("started_at") or sess.get("time")
+        started_at = raw_started.strip() if isinstance(raw_started, str) and raw_started.strip() else None
+        env_context = "outdoor_grass" if sess.get("env_context") == "outdoor_grass" else "indoor_mat"
+
+        normalized_sessions.append(
+            {
+                "external_session_id": external_session_id,
+                "report_uuid": report_uuid,
+                "started_at": started_at,
+                "env_context": env_context,
+                "shots": shots_out,
+            }
+        )
+
+    if not normalized_sessions:
+        return []
+
+    payloads: list[dict[str, Any]] = []
+    cur_batch: list[dict[str, Any]] = []
+
+    def make_payload(items: list[dict[str, Any]]) -> dict[str, Any]:
+        return {"import_type": "trackman_practice", "sessions": items}
+
+    for item in normalized_sessions:
+        candidate = cur_batch + [item]
+        size_bytes = len(json.dumps(make_payload(candidate), ensure_ascii=False).encode("utf-8"))
+        if cur_batch and (len(candidate) > sessions_limit or size_bytes >= byte_limit):
+            payloads.append(make_payload(cur_batch))
+            cur_batch = [item]
+        else:
+            cur_batch = candidate
+
+    if cur_batch:
+        payloads.append(make_payload(cur_batch))
+    return payloads
+
+
+def validate_push_url(push_url: str, allow_local_http: bool = False) -> str:
+    """Strictly validate Supabase /batch-import URL as https:// (or loopback http if opted in)."""
+    trimmed = (push_url or "").strip()
+    if not trimmed:
+        raise ValueError("push_url must be a non-empty HTTPS URL.")
+    parsed = urllib.parse.urlparse(trimmed)
+    if parsed.username or parsed.password:
+        raise ValueError("push_url must not contain embedded credentials.")
+    host = (parsed.hostname or "").lower()
+    if not host:
+        raise ValueError("push_url must include a valid hostname.")
+    if parsed.scheme == "https":
+        return trimmed
+    if parsed.scheme == "http" and allow_local_http and host in ("127.0.0.1", "localhost", "::1"):
+        return trimmed
+    raise ValueError(
+        "Refusing insecure --push-url: must use https:// "
+        "(or http://127.0.0.1 / http://localhost only with --allow-local-http)."
+    )
+
+
+def push_batch_import(
+    payloads: list[dict[str, Any]],
+    push_url: str,
+    supabase_jwt: str,
+    allow_local_http: bool = False,
+    timeout: int = 30,
+) -> list[dict[str, Any]]:
+    """POST TrackMan batch-import payloads using strict HTTPS validation and NoRedirectHandler."""
+    validated_url = validate_push_url(push_url, allow_local_http=allow_local_http)
+    jwt = normalize_token(supabase_jwt)
+    if len(jwt) < 10:
+        raise TrackManAuthError("Missing or malformed Supabase user JWT for --push-url.")
+
+    responses: list[dict[str, Any]] = []
+    for idx, payload in enumerate(payloads, 1):
+        data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        req = urllib.request.Request(
+            validated_url,
+            data=data,
+            headers={
+                "Content-Type": "application/json",
+                "Accept": "application/json",
+                "Authorization": f"Bearer {jwt}",
+                "User-Agent": "TrackManPlayerExporter/1.2",
+            },
+            method="POST",
+        )
+        try:
+            with _OPENER.open(req, timeout=timeout) as resp:
+                raw_body = resp.read().decode("utf-8")
+                responses.append(json.loads(raw_body) if raw_body else {"ok": True})
+        except TrackManGraphQLError:
+            raise
+        except urllib.error.HTTPError as e:
+            if e.code in (401, 403):
+                raise TrackManAuthError(
+                    f"Supabase /batch-import rejected JWT (HTTP {e.code}) on batch {idx}/{len(payloads)}."
+                ) from e
+            raise TrackManGraphQLError(
+                f"HTTP {e.code} from /batch-import on batch {idx}/{len(payloads)}."
+            ) from e
+        except (urllib.error.URLError, TimeoutError) as e:
+            raise TrackManGraphQLError(
+                f"Network error pushing batch {idx}/{len(payloads)}: {type(e).__name__}"
+            ) from e
+    return responses
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(
         description="Read-only TrackMan player telemetry exporter (outputs PII-free JSON)."
@@ -1087,56 +1576,116 @@ def main() -> int:
     parser.add_argument("--days", type=int, default=60, help="Practice lookback window in days (default: 60)")
     parser.add_argument("--max-practice", type=int, default=30, help="Max practice sessions (default: 30)")
     parser.add_argument("--out", type=str, default=None, help="Output JSON filename")
+    parser.add_argument(
+        "--push-url",
+        type=str,
+        default=None,
+        help="Optional HTTPS Supabase /functions/v1/batch-import endpoint URL to upload cleaned rounds/practice",
+    )
+    parser.add_argument(
+        "--push-file",
+        type=str,
+        default=None,
+        help="Existing exported JSON file to push via --push-url without prompting for a TrackMan token",
+    )
+    parser.add_argument(
+        "--supabase-jwt",
+        type=str,
+        default=None,
+        help="Supabase user JWT for --push-url (or set SUPABASE_USER_JWT env var)",
+    )
+    parser.add_argument(
+        "--allow-local-http",
+        action="store_true",
+        help="Allow http://127.0.0.1 or http://localhost for --push-url during local testing",
+    )
     args = parser.parse_args()
 
-    raw_token = os.environ.get("TRACKMAN_TOKEN", "").strip()
-    if not raw_token:
-        print("\nTrackMan Read-Only Data Exporter")
-        print("Paste your Authorization header value from portal.trackmangolf.com DevTools")
-        print("(Network tab -> filter 'graphql' -> Request Headers -> 'authorization').")
-        print("Your token is hidden while typing and is NEVER saved to the output file.\n")
-        raw_token = getpass.getpass("Paste Bearer token and press Enter: ")
+    export: dict[str, Any]
+    if args.push_file:
+        if not args.push_url:
+            print("Error: --push-file requires --push-url.", file=sys.stderr)
+            return 1
+        try:
+            with open(args.push_file, "r", encoding="utf-8") as f:
+                export = json.load(f)
+        except (OSError, json.JSONDecodeError) as e:
+            print(f"Error reading --push-file {args.push_file}: {e}", file=sys.stderr)
+            return 1
+    else:
+        raw_token = os.environ.get("TRACKMAN_TOKEN", "").strip()
+        if not raw_token:
+            print("\nTrackMan Read-Only Data Exporter")
+            print("Paste your Authorization header value from portal.trackmangolf.com DevTools")
+            print("(Network tab -> filter 'graphql' -> Request Headers -> 'authorization').")
+            print("Your token is hidden while typing and is NEVER saved to the output file.\n")
+            raw_token = getpass.getpass("Paste Bearer token and press Enter: ")
 
-    token = normalize_token(raw_token)
-    if len(token) < 20:
-        print("Error: Token looks too short. Copy the full 'Bearer eyJ...' value from DevTools.", file=sys.stderr)
-        return 1
+        token = normalize_token(raw_token)
+        if len(token) < 20:
+            print("Error: Token looks too short. Copy the full 'Bearer eyJ...' value from DevTools.", file=sys.stderr)
+            return 1
 
-    try:
-        export = export_player_data(
-            token=token,
-            max_rounds=args.rounds,
-            practice_days=args.days,
-            max_practice_sessions=args.max_practice,
-        )
-    except TrackManAuthError as e:
-        print(f"\nAUTH ERROR: {e}", file=sys.stderr)
-        return 2
-    except Exception as e:
-        print(f"\nEXPORT ERROR: {e}", file=sys.stderr)
-        return 3
-
-    safe_handle = re.sub(r"[^A-Za-z0-9_-]+", "_", export["profile"]["handle"] or "player")
-    out_path = args.out or f"trackman_export_{safe_handle}.json"
-    fd = os.open(out_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "w", encoding="utf-8") as f:
-        json.dump(export, f, indent=2)
-
-    size_kb = os.path.getsize(out_path) / 1024.0
-    print("\n" + "=" * 64)
-    print(f"DONE! Saved {out_path} ({size_kb:.1f} KB)")
-    print(f"  Player:   {export['profile']['handle']} (HCP: {export['profile']['current_trackman_hcp']})")
-    print(f"  Rounds:   {len(export['virtual_rounds'])} virtual rounds")
-    print(f"  Practice: {len(export['practice_sessions'])} sessions")
-    if export["summary"]["on_course_approach_bands"]:
-        print("  Approach Proximity (On-Course):")
-        for band, b in export["summary"]["on_course_approach_bands"].items():
-            print(
-                f"    {band:>8s}: n={b['n']:3d} | GIR {b['hit_green_pct']:5.1f}% | "
-                f"<=8ft Gimme {b['inside_8ft_gimme_pct']:5.1f}% | Med {b['median_proximity_ft']:4.1f} ft"
+        try:
+            export = export_player_data(
+                token=token,
+                max_rounds=args.rounds,
+                practice_days=args.days,
+                max_practice_sessions=args.max_practice,
             )
-    print("  Privacy:  Zero tokens, zero passwords, zero emails saved.")
-    print("=" * 64)
+        except TrackManAuthError as e:
+            print(f"\nAUTH ERROR: {e}", file=sys.stderr)
+            return 2
+        except Exception as e:
+            print(f"\nEXPORT ERROR: {e}", file=sys.stderr)
+            return 3
+
+        safe_handle = re.sub(r"[^A-Za-z0-9_-]+", "_", (export.get("profile") or {}).get("handle") or "player")
+        out_path = args.out or f"trackman_export_{safe_handle}.json"
+        fd = os.open(out_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(export, f, indent=2)
+
+        size_kb = os.path.getsize(out_path) / 1024.0
+        print("\n" + "=" * 64)
+        print(f"DONE! Saved {out_path} ({size_kb:.1f} KB)")
+        print(f"  Player:   {export['profile']['handle']} (HCP: {export['profile']['current_trackman_hcp']})")
+        print(f"  Rounds:   {len(export['virtual_rounds'])} virtual rounds")
+        print(f"  Practice: {len(export['practice_sessions'])} sessions")
+        if (export.get("summary") or {}).get("on_course_approach_bands"):
+            print("  Approach Proximity (On-Course):")
+            for band, b in export["summary"]["on_course_approach_bands"].items():
+                print(
+                    f"    {band:>8s}: n={b['n']:3d} | GIR {b['hit_green_pct']:5.1f}% | "
+                    f"<=8ft Gimme {b['inside_8ft_gimme_pct']:5.1f}% | Med {b['median_proximity_ft']:4.1f} ft"
+                )
+        print("  Privacy:  Zero tokens, zero passwords, zero emails saved.")
+        print("=" * 64)
+
+    if args.push_url:
+        raw_jwt = (args.supabase_jwt or os.environ.get("SUPABASE_USER_JWT", "")).strip()
+        if not raw_jwt:
+            raw_jwt = getpass.getpass("Paste Supabase user JWT and press Enter: ")
+        round_payloads = build_batch_import_round_payloads(export)
+        practice_payloads = build_batch_import_practice_payloads(export)
+        all_payloads = round_payloads + practice_payloads
+        if not all_payloads:
+            print("No virtual_rounds or practice_sessions found to push.")
+            return 0
+        try:
+            push_batch_import(
+                all_payloads,
+                push_url=args.push_url,
+                supabase_jwt=raw_jwt,
+                allow_local_http=args.allow_local_http,
+            )
+        except (TrackManAuthError, TrackManGraphQLError, ValueError) as e:
+            print(f"\nBATCH PUSH ERROR: {e}", file=sys.stderr)
+            return 4
+        print(
+            f"Pushed {len(round_payloads)} round batch(es) and {len(practice_payloads)} "
+            "practice batch(es) to /functions/v1/batch-import."
+        )
     return 0
 
 

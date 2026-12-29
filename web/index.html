@@ -11,19 +11,33 @@
     <link rel="stylesheet" href="./styles.css" />
   </head>
   <body>
+    <a href="#main-content" class="skip-link visually-hidden">Skip to main content</a>
     <div class="page-shell">
       <header class="site-header">
         <p class="eyebrow">Holistic Golf Coach</p>
-        <h1>Player Portal &amp; OAuth Companion</h1>
+        <h1>Player Portal &amp; Coaching Studio</h1>
         <p class="muted">
-          Multi-user golf coaching workspace backed by Supabase Row-Level Security and remote MCP.
+          Multi-user golf coaching workspace backed by Supabase Row-Level Security, remote MCP, and
+          client-side GPU swing video calibration.
         </p>
       </header>
 
-      <main>
+      <main id="main-content">
         <section class="card" aria-labelledby="routes-heading">
-          <h2 id="routes-heading">Available Routes</h2>
+          <h2 id="routes-heading">Workspace Tools</h2>
           <nav class="nav-grid" aria-label="Primary application routes">
+            <a class="nav-tile" href="./matrix/">
+              <span>Bag Matrix &amp; Coaching Controls</span>
+              <span class="nav-tile-desc">
+                Bag gapping, shot exclusions, Coach's Notebook, locked focus rules, and teammate consent.
+              </span>
+            </a>
+            <a class="nav-tile" href="./view/">
+              <span>Client-Side GPU Visual Studio</span>
+              <span class="nav-tile-desc">
+                Auto-leveled TrackMan or local swing video, 3:1 tempo, MediaPipe GPU pose, and Before-vs-After snapshots.
+              </span>
+            </a>
             <a class="nav-tile" href="./oauth/consent/">
               <span>OAuth 2.1 Consent</span>
               <span class="nav-tile-desc">Authorize remote MCP clients securely via PKCE.</span>

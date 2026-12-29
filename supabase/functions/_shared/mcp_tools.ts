@@ -13,11 +13,27 @@ import {
   type VerifiedUser,
 } from "./security.ts";
 import { type UserSupabaseClient } from "./supabase_client.ts";
+import {
+  MPS_TO_MPH,
+  M_TO_YD,
+  M_TO_IN,
+  M_TO_MM,
+  computeArcBaselineDeltas,
+  extractTrackManSessionMeta,
+  parseTrackManReportPayload,
+  parseValidIsoTimestamp,
+} from "./trackman_adapter.ts";
+import {
+  buildStockClubBaselinesFromShots,
+  computeBagGappingAnalytics,
+  computeProgressTrendsAnalytics,
+  computeSessionDetailAnalytics,
+  mean,
+} from "./analytics_engine.ts";
+import { computeCaddieAdvice, type HoleProfileInput } from "./caddie_engine.ts";
+import { computeCourseAuditAnalytics } from "./course_audit_engine.ts";
 
-export const MPS_TO_MPH = 2.2369362920544;
-export const M_TO_YD = 1.0936132983377;
-export const M_TO_IN = 39.370078740157;
-export const M_TO_MM = 1000.0;
+export { MPS_TO_MPH, M_TO_YD, M_TO_IN, M_TO_MM };
 const RETENTION_WINDOW_MS = 48 * 60 * 60 * 1000;
 const TRACKMAN_API_BASE = "https://golf-player-activities.trackmangolf.com/api/reports";
 const TRACKMAN_FETCH_TIMEOUT_MS = 15_000;
@@ -81,6 +97,7 @@ export const MCP_TOOLS: McpToolDefinition[] = [
           enum: ["session_detail", "bag_gapping", "progress_trends", "course_audit"],
         },
         session_id: { type: "string" },
+        warmup_session_id: { type: "string" },
         club_name: { type: "string" },
         window_days: { type: "number" },
         today_gear_offset_yds: { type: "number" },
@@ -114,6 +131,9 @@ export const MCP_TOOLS: McpToolDefinition[] = [
           enum: ["solo", "foursomes", "greensomes", "better_ball", "scramble"],
         },
         teammate_user_id: { type: "string" },
+        team_link_id: { type: "string" },
+        gimme_circle_ft: { type: "number", minimum: 1, maximum: 30 },
+        hole_profiles: { type: "array", items: { type: "object" } },
         observed_screen_text: { type: "string" },
       },
       required: ["target_distance_yds"],
@@ -158,6 +178,7 @@ export const MCP_TOOLS: McpToolDefinition[] = [
         env_context: { type: "string", enum: ["indoor_mat", "outdoor_grass"] },
         practice_stage: { type: "string", enum: ["blocked", "differential", "random_transfer"] },
         session_mode: { type: "string" },
+        force_reingest: { type: "boolean" },
       },
       required: ["source"],
       additionalProperties: false,
@@ -270,33 +291,8 @@ export const MCP_TOOLS: McpToolDefinition[] = [
 ];
 
 // =============================================================================
-// Helpers (Math, Validation, Sanitization, Forbidden Key Scanning)
+// Helpers (Validation & Forbidden Key Scanning)
 // =============================================================================
-
-function round2(n: number): number {
-  return Math.round(n * 100) / 100;
-}
-
-function round3(n: number): number {
-  return Math.round(n * 1000) / 1000;
-}
-
-function cleanPositiveNum(val: unknown): number | null {
-  if (typeof val !== "number" || !Number.isFinite(val) || val <= 0) return null;
-  return val;
-}
-
-function cleanSignedNum(val: unknown): number | null {
-  if (typeof val !== "number" || !Number.isFinite(val)) return null;
-  return val;
-}
-
-function parseValidIsoTimestamp(raw: unknown): string | null {
-  if (typeof raw !== "string" || raw.trim() === "") return null;
-  const parsedMs = Date.parse(raw.trim());
-  if (!Number.isFinite(parsedMs)) return null;
-  return new Date(parsedMs).toISOString();
-}
 
 function requireUuidArg(val: unknown, fieldName: string): string {
   try {
@@ -304,40 +300,6 @@ function requireUuidArg(val: unknown, fieldName: string): string {
   } catch (err) {
     throw new ToolExecutionError(err instanceof Error ? err.message : `Invalid ${fieldName}`);
   }
-}
-
-function percentile(values: number[], p: number): number | null {
-  if (values.length === 0) return null;
-  const sorted = [...values].sort((a, b) => a - b);
-  if (sorted.length === 1) return round2(sorted[0]);
-  const idx = (sorted.length - 1) * p;
-  const lower = Math.floor(idx);
-  const upper = Math.ceil(idx);
-  if (lower === upper) return round2(sorted[lower]);
-  return round2(sorted[lower] + (sorted[upper] - sorted[lower]) * (idx - lower));
-}
-
-function mean(values: number[]): number | null {
-  if (values.length === 0) return null;
-  const sum = values.reduce((acc, v) => acc + v, 0);
-  return round2(sum / values.length);
-}
-
-function isDriverOrWood(clubName: string): boolean {
-  const lower = clubName.toLowerCase();
-  return lower.includes("driver") || lower.includes("wood") || /^\d+w\b/.test(lower);
-}
-
-function isReducedAccuracyFlagged(
-  stroke: Record<string, unknown>,
-  meas: Record<string, unknown>,
-): boolean {
-  const check = (flag: unknown): boolean => {
-    if (flag === true) return true;
-    if (Array.isArray(flag) && flag.length > 0) return true;
-    return false;
-  };
-  return check(stroke.ReducedAccuracy) || check(meas.ReducedAccuracy);
 }
 
 function findForbiddenKey(value: unknown, forbiddenKeys: Set<string>): string | null {
@@ -447,10 +409,10 @@ async function runQueryGolfAnalytics(
   const clubFilter = typeof args.club_name === "string" && args.club_name.trim() !== ""
     ? sanitizeExternalText(args.club_name, 64)
     : undefined;
-  const gearOffset = typeof args.today_gear_offset_yds === "number" &&
+  const explicitGearOffset = typeof args.today_gear_offset_yds === "number" &&
       Number.isFinite(args.today_gear_offset_yds)
     ? args.today_gear_offset_yds
-    : 0;
+    : null;
 
   if (view === "session_detail") {
     const query: Record<string, string> = {
@@ -458,137 +420,116 @@ async function runQueryGolfAnalytics(
       order: "shot_time.asc",
       limit: "250",
     };
-    if (args.session_id !== undefined && args.session_id !== null && String(args.session_id).trim() !== "") {
-      query.session_id = `eq.${requireUuidArg(args.session_id, "session_id")}`;
+    let validatedSessionId: string | null = null;
+    if (
+      args.session_id !== undefined &&
+      args.session_id !== null &&
+      String(args.session_id).trim() !== ""
+    ) {
+      validatedSessionId = requireUuidArg(args.session_id, "session_id");
+      query.session_id = `eq.${validatedSessionId}`;
     }
     if (clubFilter) {
       query.club_name = `eq.${clubFilter}`;
     }
-    const shots = await ctx.db.select("shots", query);
-    const activeShots = shots.filter(
-      (s) => s.exclude_reason == null && s.reduced_accuracy !== true,
-    );
-    const carries = activeShots
-      .map((s) => Number(s.carry_yds))
-      .filter((v) => Number.isFinite(v) && v > 0);
-    const smashes = activeShots
-      .map((s) => Number(s.smash_factor))
-      .filter((v) => Number.isFinite(v) && v > 0);
-    const matFlags = {
-      clean_turf: activeShots.filter((s) => s.mat_fat_risk === "clean_turf").length,
-      mat_forgiven_heavy: activeShots.filter((s) => s.mat_fat_risk === "mat_forgiven_heavy").length,
-      turf_fat_risk: activeShots.filter((s) => s.mat_fat_risk === "turf_fat_risk").length,
-    };
 
-    return {
-      view,
-      total_shots: shots.length,
-      valid_shots: activeShots.length,
-      excluded_shots: shots.length - activeShots.length,
-      impact_first_summary: {
-        median_carry_yds: percentile(carries, 0.5),
-        p25_carry_yds: percentile(carries, 0.25),
-        p75_carry_yds: percentile(carries, 0.75),
-        avg_smash_factor: mean(smashes),
-        mat_lie_breakdown: matFlags,
-      },
-    };
+    const [shots, clubsAndShots, sessionRows, historicalShots] = await Promise.all([
+      ctx.db.select("shots", query),
+      ctx.db.select("clubs_and_shots", { select: "*", limit: "100" }),
+      validatedSessionId
+        ? ctx.db.select("sessions", { select: "*", id: `eq.${validatedSessionId}`, limit: "1" })
+        : Promise.resolve([]),
+      validatedSessionId
+        ? ctx.db.select("shots", {
+          select: "session_id,club_name,carry_yds,smash_factor,exclude_reason,reduced_accuracy",
+          order: "created_at.desc",
+          limit: "500",
+        })
+        : Promise.resolve([]),
+    ]);
+
+    const signedUrls = new Map<string, string>();
+    const visualShots = shots
+      .filter((s) => {
+        const pv = s.pose_and_visual_json;
+        return Boolean(
+          pv &&
+            typeof pv === "object" &&
+            !Array.isArray(pv) &&
+            typeof (pv as Record<string, unknown>).storage_path === "string" &&
+            String((pv as Record<string, unknown>).storage_path).trim() !== "",
+        );
+      })
+      .slice(0, 15);
+
+    await Promise.all(
+      visualShots.map(async (s) => {
+        const storagePath = String((s.pose_and_visual_json as Record<string, unknown>).storage_path);
+        try {
+          const signed = await ctx.db.createSignedStorageUrl("swing-visuals", storagePath, 900);
+          signedUrls.set(String(s.id ?? storagePath), signed);
+        } catch {
+          // Non-fatal if storage object was deleted or inaccessible
+        }
+      }),
+    );
+
+    const priorShots = validatedSessionId
+      ? historicalShots.filter((s) => String(s.session_id ?? "") !== validatedSessionId)
+      : historicalShots;
+    const baselineSource = priorShots.length > 0 ? priorShots : historicalShots;
+    const stockBaselines = baselineSource.length > 0
+      ? buildStockClubBaselinesFromShots(baselineSource)
+      : undefined;
+
+    return computeSessionDetailAnalytics(
+      shots,
+      clubsAndShots,
+      sessionRows[0] ?? null,
+      signedUrls,
+      stockBaselines,
+    );
   }
 
   if (view === "bag_gapping") {
     const query: Record<string, string> = {
-      select: "club_name,carry_yds,total_yds,land_angle_deg,smash_factor,exclude_reason,reduced_accuracy,created_at",
-      order: "created_at.desc",
+      select:
+        "club_name,carry_yds,total_yds,carry_side_yds,land_angle_deg,smash_factor,exclude_reason,reduced_accuracy,created_at,shot_time",
+      order: "shot_time.desc,created_at.desc",
       limit: "1000",
     };
     if (clubFilter) {
       query.club_name = `eq.${clubFilter}`;
     }
 
-    const [shots, clubSpecs] = await Promise.all([
+    let warmupSessionId: string | null = null;
+    if (
+      args.warmup_session_id !== undefined &&
+      args.warmup_session_id !== null &&
+      String(args.warmup_session_id).trim() !== ""
+    ) {
+      warmupSessionId = requireUuidArg(args.warmup_session_id, "warmup_session_id");
+    }
+
+    const [shots, clubSpecs, warmupShots] = await Promise.all([
       ctx.db.select("shots", query),
       ctx.db.select("clubs_and_shots", {
-        select: "club_name,equipment_revision_date",
+        select: "*",
         limit: "100",
       }),
+      warmupSessionId
+        ? ctx.db.select("shots", {
+          select: "club_name,carry_yds,exclude_reason,reduced_accuracy",
+          session_id: `eq.${warmupSessionId}`,
+          limit: "250",
+        })
+        : Promise.resolve([]),
     ]);
 
-    // Build latest equipment_revision_date epoch per club
-    const revisionCutoffByClub = new Map<string, number>();
-    for (const spec of clubSpecs) {
-      const club = String(spec.club_name ?? "");
-      const revMs = typeof spec.equipment_revision_date === "string"
-        ? Date.parse(spec.equipment_revision_date)
-        : NaN;
-      if (club && Number.isFinite(revMs)) {
-        const existing = revisionCutoffByClub.get(club) ?? -Infinity;
-        if (revMs > existing) revisionCutoffByClub.set(club, revMs);
-      }
-    }
-
-    const byClub = new Map<string, Array<Record<string, unknown>>>();
-    for (const s of shots) {
-      if (s.exclude_reason != null || s.reduced_accuracy === true) continue;
-      const club = String(s.club_name ?? "Unknown");
-      const cutoffMs = revisionCutoffByClub.get(club);
-      if (cutoffMs !== undefined && typeof s.created_at === "string") {
-        const shotMs = Date.parse(s.created_at);
-        if (Number.isFinite(shotMs) && shotMs < cutoffMs) continue;
-      }
-      const list = byClub.get(club) ?? [];
-      list.push(s);
-      byClub.set(club, list);
-    }
-
-    const clubsSummary = [...byClub.entries()]
-      .map(([club, rows]) => {
-        const carries = rows
-          .map((r) => Number(r.carry_yds))
-          .filter((v) => Number.isFinite(v) && v > 0)
-          .map((v) => v + gearOffset);
-        const totals = rows
-          .map((r) => Number(r.total_yds))
-          .filter((v) => Number.isFinite(v) && v > 0)
-          .map((v) => v + gearOffset);
-        const landAngles = rows
-          .map((r) => Number(r.land_angle_deg))
-          .filter((v) => Number.isFinite(v) && v > 0);
-        const smashes = rows
-          .map((r) => Number(r.smash_factor))
-          .filter((v) => Number.isFinite(v) && v > 0);
-
-        const medianLand = percentile(landAngles, 0.5);
-        return {
-          club_name: club,
-          shot_count: rows.length,
-          p25_carry_yds: percentile(carries, 0.25),
-          median_carry_yds: percentile(carries, 0.5),
-          p75_carry_yds: percentile(carries, 0.75),
-          median_total_yds: percentile(totals, 0.5),
-          median_land_angle_deg: medianLand,
-          median_smash_factor: percentile(smashes, 0.5),
-          green_holding_alert: !isDriverOrWood(club) && medianLand !== null && medianLand < 45,
-        };
-      })
-      .sort((a, b) => (b.median_carry_yds ?? 0) - (a.median_carry_yds ?? 0));
-
-    const gappingAlerts: string[] = [];
-    for (let i = 0; i < clubsSummary.length - 1; i += 1) {
-      const a = clubsSummary[i];
-      const b = clubsSummary[i + 1];
-      if (a.median_carry_yds !== null && b.median_carry_yds !== null) {
-        const gap = round2(a.median_carry_yds - b.median_carry_yds);
-        if (gap > 15) gappingAlerts.push(`Large gap (${gap} yds) between ${a.club_name} and ${b.club_name}`);
-        if (gap < 7) gappingAlerts.push(`Club overlap (${gap} yds) between ${a.club_name} and ${b.club_name}`);
-      }
-    }
-
-    return {
-      view,
-      today_gear_offset_yds: gearOffset,
-      clubs: clubsSummary,
-      gapping_alerts: gappingAlerts,
-    };
+    return computeBagGappingAnalytics(shots, clubSpecs, {
+      today_gear_offset_yds: explicitGearOffset,
+      warmup_shots: warmupSessionId ? warmupShots : undefined,
+    });
   }
 
   if (view === "progress_trends") {
@@ -597,56 +538,56 @@ async function runQueryGolfAnalytics(
       : 30;
     const cutoffIso = new Date(ctx.now() - windowDays * 24 * 3600 * 1000).toISOString();
     const query: Record<string, string> = {
-      select: "club_name,carry_yds,smash_factor,mat_fat_risk,exclude_reason,reduced_accuracy,created_at",
-      created_at: `gte.${cutoffIso}`,
-      order: "created_at.asc",
+      select:
+        "session_id,club_name,carry_yds,carry_side_yds,smash_factor,mat_fat_risk,tempo_3_to_1,attack_angle_deg,club_path_deg,face_to_path_deg,exclude_reason,reduced_accuracy,created_at,shot_time",
+      or: `(shot_time.gte.${cutoffIso},and(shot_time.is.null,created_at.gte.${cutoffIso}))`,
+      order: "shot_time.asc,created_at.asc",
       limit: "1000",
     };
     if (clubFilter) query.club_name = `eq.${clubFilter}`;
-    const shots = await ctx.db.select("shots", query);
-    const valid = shots.filter((s) => s.exclude_reason == null && s.reduced_accuracy !== true);
-    const mid = Math.floor(valid.length / 2);
-    const firstHalf = valid.slice(0, mid);
-    const secondHalf = valid.slice(mid);
 
-    const avgCarry = (arr: Array<Record<string, unknown>>) =>
-      mean(arr.map((s) => Number(s.carry_yds)).filter((v) => Number.isFinite(v) && v > 0));
-    const fatRate = (arr: Array<Record<string, unknown>>) =>
-      arr.length === 0
-        ? null
-        : round2((arr.filter((s) => s.mat_fat_risk !== "clean_turf").length / arr.length) * 100);
+    const [shots, activeArcs, equipmentChanges] = await Promise.all([
+      ctx.db.select("shots", query),
+      ctx.db.select("coaching_arcs", {
+        select: "*",
+        status: "eq.active",
+        order: "updated_at.desc",
+        limit: "10",
+      }),
+      ctx.db.select("coaching_journal", {
+        select: "id,entry_type,club,content,created_at",
+        entry_type: "eq.equipment_change",
+        order: "created_at.desc",
+        limit: "20",
+      }),
+    ]);
 
-    return {
-      view,
+    return computeProgressTrendsAnalytics(shots, activeArcs, equipmentChanges, {
       window_days: windowDays,
-      valid_shot_count: valid.length,
-      before_period: {
-        shot_count: firstHalf.length,
-        avg_carry_yds: avgCarry(firstHalf),
-        mat_fat_pct: fatRate(firstHalf),
-      },
-      after_period: {
-        shot_count: secondHalf.length,
-        avg_carry_yds: avgCarry(secondHalf),
-        mat_fat_pct: fatRate(secondHalf),
-      },
-    };
+      nowMs: ctx.now(),
+    });
   }
 
   if (view === "course_audit") {
-    const [rounds, roundShots] = await Promise.all([
+    const [rounds, roundShots, practiceShots, profiles] = await Promise.all([
       ctx.db.select("virtual_rounds", { select: "*", order: "played_at.desc", limit: "20" }),
       ctx.db.select("round_shots", { select: "*", order: "created_at.desc", limit: "1000" }),
+      ctx.db.select("shots", {
+        select: "club_name,carry_yds,carry_side_yds,exclude_reason,reduced_accuracy",
+        order: "created_at.desc",
+        limit: "1000",
+      }),
+      ctx.db.select("golfer_profiles", { select: "enabled_modules_json", limit: "1" }),
     ]);
-    const penalties = roundShots.reduce((sum, s) => sum + (Number(s.penalty_strokes) || 0), 0);
-    const gimmes = roundShots.filter((s) => s.gimme_given === true).length;
-    return {
-      view,
-      rounds_analyzed: rounds.length,
-      round_shots_analyzed: roundShots.length,
-      total_penalty_strokes: penalties,
-      gimme_count: gimmes,
-    };
+
+    const enabledModules = (profiles[0]?.enabled_modules_json &&
+        typeof profiles[0].enabled_modules_json === "object"
+      ? profiles[0].enabled_modules_json
+      : undefined) as Record<string, unknown> | undefined;
+
+    return computeCourseAuditAnalytics(rounds, roundShots, practiceShots, {
+      enabled_modules: enabledModules,
+    });
   }
 
   throw new ToolExecutionError(`Unsupported analytics view: ${view}`);
@@ -663,7 +604,6 @@ async function runGetCaddieAdvice(
   const elevationFt = typeof args.elevation_ft === "number" && Number.isFinite(args.elevation_ft)
     ? args.elevation_ft
     : 0;
-  const effectiveDistance = round2(targetDistance + elevationFt / 3);
   const mode = typeof args.mode === "string" ? args.mode : "solo";
 
   const courseName = typeof args.course_name === "string"
@@ -683,9 +623,19 @@ async function runGetCaddieAdvice(
     validatedTeammateId = requireUuidArg(args.teammate_user_id, "teammate_user_id");
   }
 
+  let validatedTeamLinkId: string | null = null;
+  if (
+    mode !== "solo" &&
+    args.team_link_id !== undefined &&
+    args.team_link_id !== null &&
+    String(args.team_link_id).trim() !== ""
+  ) {
+    validatedTeamLinkId = requireUuidArg(args.team_link_id, "team_link_id");
+  }
+
   const [shots, yardageGuides] = await Promise.all([
     ctx.db.select("shots", {
-      select: "club_name,carry_yds,land_angle_deg,exclude_reason,reduced_accuracy",
+      select: "club_name,carry_yds,carry_side_yds,land_angle_deg,exclude_reason,reduced_accuracy",
       limit: "500",
     }),
     courseName && holeNo
@@ -698,86 +648,97 @@ async function runGetCaddieAdvice(
       : Promise.resolve([]),
   ]);
 
-  const byClub = new Map<string, { carries: number[]; lands: number[] }>();
-  for (const s of shots) {
-    if (s.exclude_reason != null || s.reduced_accuracy === true) continue;
-    const carry = Number(s.carry_yds);
-    if (!Number.isFinite(carry) || carry <= 0) continue;
-    const club = String(s.club_name ?? "Unknown");
-    const entry = byClub.get(club) ?? { carries: [], lands: [] };
-    entry.carries.push(carry);
-    const land = Number(s.land_angle_deg);
-    if (Number.isFinite(land) && land > 0) entry.lands.push(land);
-    byClub.set(club, entry);
-  }
-
-  const rankedClubs = [...byClub.entries()]
-    .map(([club_name, data]) => {
-      const medianCarry = percentile(data.carries, 0.5) ?? 0;
-      return {
-        club_name,
-        p25_carry_yds: percentile(data.carries, 0.25),
-        median_carry_yds: medianCarry,
-        p75_carry_yds: percentile(data.carries, 0.75),
-        median_land_angle_deg: percentile(data.lands, 0.5),
-        distance_delta_yds: round2(medianCarry - effectiveDistance),
-      };
-    })
-    .sort((a, b) => Math.abs(a.distance_delta_yds) - Math.abs(b.distance_delta_yds));
-
   let teammateStats: unknown = null;
-  if (validatedTeammateId) {
-    teammateStats = await ctx.db.rpc("get_teammate_aggregated_stats", {
-      p_teammate_user_id: validatedTeammateId,
-    });
+  if (mode !== "solo") {
+    if (validatedTeammateId) {
+      teammateStats = await ctx.db.rpc("get_teammate_aggregated_stats", {
+        p_teammate_user_id: validatedTeammateId,
+      });
+    } else if (validatedTeamLinkId) {
+      const links = await ctx.db.select("team_links", {
+        select: "id,teammate_user_id,imported_stats_json,status",
+        id: `eq.${validatedTeamLinkId}`,
+        status: "eq.active",
+        limit: "1",
+      });
+      const link = links[0];
+      if (link) {
+        if (typeof link.teammate_user_id === "string" && link.teammate_user_id.trim() !== "") {
+          teammateStats = await ctx.db.rpc("get_teammate_aggregated_stats", {
+            p_teammate_user_id: link.teammate_user_id,
+          });
+        } else if (link.imported_stats_json && typeof link.imported_stats_json === "object") {
+          teammateStats = link.imported_stats_json;
+        }
+      }
+    } else {
+      // Fallback: check active external team_links row with imported_stats_json
+      const links = await ctx.db.select("team_links", {
+        select: "id,teammate_user_id,imported_stats_json,status",
+        status: "eq.active",
+        limit: "5",
+      });
+      const externalLink = links.find(
+        (l) => !l.teammate_user_id && l.imported_stats_json && typeof l.imported_stats_json === "object",
+      );
+      if (externalLink) {
+        teammateStats = externalLink.imported_stats_json;
+      }
+    }
   }
 
-  const rawGuide = yardageGuides[0] ?? null;
-  const greenSlopeKnown = Boolean(
-    rawGuide && String(rawGuide.green_slope_summary ?? "").trim() !== "",
-  );
-
-  const wrapStringList = (val: unknown): string[] =>
-    Array.isArray(val)
-      ? val.map((item) => wrapUntrustedData(String(item ?? ""), "course_yardage_guide", 120))
-      : [];
-
-  const wrappedGuide = rawGuide
-    ? {
-      course_name: wrapUntrustedData(String(rawGuide.course_name ?? ""), "course_yardage_guide", 120),
-      hole_no: rawGuide.hole_no,
-      green_slope_summary: wrapUntrustedData(
-        String(rawGuide.green_slope_summary ?? ""),
-        "course_yardage_guide",
-        400,
-      ),
-      personal_notes: wrapUntrustedData(
-        String(rawGuide.personal_notes ?? ""),
-        "course_yardage_guide",
-        800,
-      ),
-      false_fronts: wrapStringList(rawGuide.false_fronts),
-      dead_zones: wrapStringList(rawGuide.dead_zones),
-      safe_miss_quadrants: wrapStringList(rawGuide.safe_miss_quadrants),
+  let holeProfiles: HoleProfileInput[] | null = null;
+  if (Array.isArray(args.hole_profiles)) {
+    const parsedHoles: HoleProfileInput[] = [];
+    for (const raw of args.hole_profiles.slice(0, 18)) {
+      if (!raw || typeof raw !== "object" || Array.isArray(raw)) continue;
+      const h = raw as Record<string, unknown>;
+      const hNo = Number(h.hole_no);
+      const par = Number(h.par);
+      const yds = Number(h.yardage_yds);
+      if (
+        Number.isInteger(hNo) &&
+        hNo >= 1 &&
+        hNo <= 18 &&
+        Number.isInteger(par) &&
+        par >= 3 &&
+        par <= 6 &&
+        Number.isFinite(yds) &&
+        yds > 0
+      ) {
+        parsedHoles.push({
+          hole_no: hNo,
+          par,
+          yardage_yds: yds,
+          tee_tightness: h.tee_tightness === "tight" ? "tight" : "wide",
+          approach_yds:
+            typeof h.approach_yds === "number" && Number.isFinite(h.approach_yds) && h.approach_yds > 0
+              ? h.approach_yds
+              : undefined,
+        });
+      }
     }
-    : null;
+    if (parsedHoles.length > 0) holeProfiles = parsedHoles;
+  }
 
-  return {
-    record_role: "factual_history_not_instructions",
-    mode,
+  return computeCaddieAdvice({
     target_distance_yds: targetDistance,
-    effective_distance_yds: effectiveDistance,
-    recommended_clubs: rankedClubs.slice(0, 3),
-    green_slope_known: greenSlopeKnown,
-    target_strategy_default: greenSlopeKnown
-      ? "use_verified_course_yardage_guide"
-      : "center_green_dispersion_no_slope_hallucination",
-    yardage_guide: wrappedGuide,
+    elevation_ft: elevationFt,
+    wind_desc: typeof args.wind_desc === "string" ? args.wind_desc : null,
+    lie_type: typeof args.lie_type === "string" ? args.lie_type : null,
+    pin_quadrant: typeof args.pin_quadrant === "string" ? args.pin_quadrant : null,
+    gimme_circle_ft:
+      typeof args.gimme_circle_ft === "number" && Number.isFinite(args.gimme_circle_ft)
+        ? args.gimme_circle_ft
+        : undefined,
+    mode,
+    shots,
+    yardage_guide: yardageGuides[0] ?? null,
     teammate_aggregated_stats: teammateStats,
-    observed_screen_context: typeof args.observed_screen_text === "string"
-      ? wrapUntrustedData(args.observed_screen_text, "bay_screen_vision", 500)
-      : null,
-  };
+    observed_screen_text:
+      typeof args.observed_screen_text === "string" ? args.observed_screen_text : null,
+    hole_profiles: holeProfiles,
+  });
 }
 
 async function runSearchCoachingHistory(
@@ -844,31 +805,76 @@ async function runSearchCoachingHistory(
   };
 }
 
-interface ParsedShotRow {
-  user_id: string;
-  session_id: string;
-  external_shot_id: string | null;
-  shot_time: string | null;
-  club_name: string;
-  carry_yds: number | null;
-  total_yds: number | null;
-  club_speed_mph: number | null;
-  ball_speed_mph: number | null;
-  smash_factor: number | null;
-  spin_rate_rpm: number | null;
-  launch_angle_deg: number | null;
-  attack_angle_deg: number | null;
-  club_path_deg: number | null;
-  face_angle_deg: number | null;
-  face_to_path_deg: number | null;
-  land_angle_deg: number | null;
-  carry_side_yds: number | null;
-  impact_offset_mm: number | null;
-  impact_height_mm: number | null;
-  low_point_distance_in: number | null;
-  mat_fat_risk: "clean_turf" | "mat_forgiven_heavy" | "turf_fat_risk";
-  reduced_accuracy: boolean;
-  drill_tag: string | null;
+function buildVisualStudioUrl(
+  webBase: string,
+  sessionId: string,
+  refKind: "report" | "activity",
+  reportId: string,
+  shotIds: string[],
+): string {
+  const queryKey = refKind === "activity" ? "a" : "r";
+  const viewParams = new URLSearchParams({
+    session: sessionId,
+    [queryKey]: reportId,
+  });
+  const topIds = shotIds.filter(Boolean).slice(0, 12);
+  if (topIds.length > 0) {
+    viewParams.set("shots", topIds.join(","));
+  }
+  return `${webBase}/view?${viewParams.toString()}`;
+}
+
+function summarizeIngestedShots(shots: Array<Record<string, unknown>>) {
+  const validShots = shots.filter(
+    (s) => s.reduced_accuracy !== true && s.exclude_reason == null,
+  );
+  const validCarries = validShots
+    .map((s) => Number(s.carry_yds))
+    .filter((v) => Number.isFinite(v) && v > 0);
+  const validClubSpeeds = validShots
+    .map((s) => Number(s.club_speed_mph))
+    .filter((v) => Number.isFinite(v) && v > 0);
+
+  return {
+    validShots,
+    summary: {
+      total_shot_count: shots.length,
+      valid_shot_count: validShots.length,
+      excluded_reduced_accuracy_count: shots.filter((s) => s.reduced_accuracy === true).length,
+      excluded_guest_shot_count: shots.filter((s) => s.exclude_reason === "guest_shot").length,
+      avg_carry_yds: mean(validCarries, 2),
+      avg_club_speed_mph: mean(validClubSpeeds, 2),
+      mat_forgiven_heavy_count: validShots.filter((s) => s.mat_fat_risk === "mat_forgiven_heavy")
+        .length,
+      turf_fat_risk_count: validShots.filter((s) => s.mat_fat_risk === "turf_fat_risk").length,
+    },
+  };
+}
+
+function summarizeStoredPoseVideos(shots: Array<Record<string, unknown>>) {
+  let hasDl = false;
+  let hasFrontFo = false;
+  let rearDupes = 0;
+  let sasExpired = false;
+  for (const s of shots) {
+    const pv = s.pose_and_visual_json;
+    if (!pv || typeof pv !== "object" || Array.isArray(pv)) continue;
+    const obj = pv as Record<string, unknown>;
+    if (obj.has_dl === true) hasDl = true;
+    if (obj.has_front_fo === true) hasFrontFo = true;
+    if (obj.sas_expired === true) sasExpired = true;
+    if (Array.isArray(obj.cameras)) {
+      rearDupes += obj.cameras.filter(
+        (c) => c && typeof c === "object" && (c as Record<string, unknown>).role === "rear_fo_duplicate",
+      ).length;
+    }
+  }
+  return {
+    has_dl: hasDl,
+    has_front_fo: hasFrontFo,
+    rear_fo_duplicates_filtered: rearDupes,
+    sas_expired: sasExpired,
+  };
 }
 
 async function runIngestTrackManSession(
@@ -890,6 +896,61 @@ async function runIngestTrackManSession(
 
   const source = typeof args.source === "string" ? args.source : "";
   const ref = extractTrackManReportId(source);
+  const forceReingest = args.force_reingest === true;
+
+  const [profiles, activeArcs, existingSessions] = await Promise.all([
+    ctx.db.select("golfer_profiles", {
+      select: "ignored_facility_rep_names",
+      limit: "1",
+    }),
+    ctx.db.select("coaching_arcs", {
+      select: "*",
+      status: "eq.active",
+      order: "updated_at.desc",
+      limit: "10",
+    }),
+    ctx.db.select("sessions", {
+      select: "id,report_uuid,source_type,env_context,started_at",
+      report_uuid: `eq.${ref.id}`,
+      limit: "1",
+    }),
+  ]);
+
+  // Idempotency: return existing session cleanly unless force_reingest === true
+  if (existingSessions.length > 0 && !forceReingest) {
+    const existing = existingSessions[0];
+    const existingSessionId = String(existing.id ?? "");
+    const existingShots = existingSessionId
+      ? await ctx.db.select("shots", {
+        select: "*",
+        session_id: `eq.${existingSessionId}`,
+        order: "shot_time.asc",
+        limit: "250",
+      })
+      : [];
+    const { summary } = summarizeIngestedShots(existingShots);
+    const visualStudioUrl = buildVisualStudioUrl(
+      webBase,
+      existingSessionId,
+      ref.kind,
+      ref.id,
+      existingShots.map((s) => String(s.id ?? "")),
+    );
+    return {
+      already_ingested: true,
+      session_id: existingSessionId,
+      report_uuid: ref.id,
+      source_kind: ref.kind,
+      env_context: existing.env_context ?? "indoor_mat",
+      visual_studio_url: visualStudioUrl,
+      videos_summary: summarizeStoredPoseVideos(existingShots),
+      summary,
+    };
+  }
+
+  const ignoredFacilityRepNames = Array.isArray(profiles[0]?.ignored_facility_rep_names)
+    ? (profiles[0].ignored_facility_rep_names as unknown[]).map((n) => String(n ?? ""))
+    : [];
 
   const endpoint = ref.kind === "activity"
     ? `${TRACKMAN_API_BASE}/getactivityreport`
@@ -917,18 +978,8 @@ async function runIngestTrackManSession(
     throw new ToolExecutionError("TrackMan API returned an invalid JSON payload");
   }
   const report = rawReport as Record<string, unknown>;
-  const rawGroups = Array.isArray(report.StrokeGroups)
-    ? (report.StrokeGroups as Array<Record<string, unknown>>)
-    : [];
-
-  const sortableTime = (raw: unknown): number => {
-    const ms = Date.parse(String(raw ?? ""));
-    return Number.isFinite(ms) ? ms : Number.POSITIVE_INFINITY;
-  };
-
-  const sortedGroups = [...rawGroups].sort((a, b) => {
-    return sortableTime(a.Date ?? a.Time) - sortableTime(b.Date ?? b.Time);
-  });
+  const nowMs = ctx.now();
+  const sessionMeta = extractTrackManSessionMeta(report, nowMs);
 
   const envContext = args.env_context === "outdoor_grass" ? "outdoor_grass" : "indoor_mat";
   const practiceStage =
@@ -939,191 +990,56 @@ async function runIngestTrackManSession(
     ? sanitizeExternalText(args.session_mode, 48)
     : "practice";
 
-  const startedAt = parseValidIsoTimestamp(report.Time) ?? new Date(ctx.now()).toISOString();
-
   const insertedSessions = await ctx.db.insert("sessions", {
     user_id: ctx.user.sub,
     source_type: ref.kind === "activity" ? "trackman_activity" : "trackman_report",
     report_uuid: ref.id,
     env_context: envContext,
-    sensor_model: "trackman_io",
+    sensor_model: sessionMeta.sensor_model,
+    facility_key: sessionMeta.facility_key,
+    bay_key: sessionMeta.bay_key,
     session_mode: sessionMode || "practice",
     practice_stage: practiceStage,
-    started_at: startedAt,
+    started_at: sessionMeta.started_at,
   });
   const sessionId = typeof insertedSessions[0]?.id === "string" ? insertedSessions[0].id : "";
   if (!sessionId) {
     throw new ToolExecutionError("Failed to persist session record in database");
   }
 
-  interface TempShot {
-    row: ParsedShotRow;
-    rawLowPointM: number | null;
-  }
-
-  const tempShots: TempShot[] = [];
-  const clubSpinSamples = new Map<string, number[]>();
-  const clubLaunchSamples = new Map<string, number[]>();
-  const clubSmashSamples = new Map<string, number[]>();
-
-  for (const group of sortedGroups) {
-    const groupClub = sanitizeExternalText(String(group.Club ?? "Unknown"), 48) || "Unknown";
-    const groupTags = Array.isArray(group.Tags)
-      ? group.Tags.map((t) => sanitizeExternalText(String(t ?? ""), 48)).filter(Boolean)
-      : [];
-    const drillTag = groupTags.length > 0 ? groupTags.join(", ").slice(0, 120) : null;
-
-    const strokes = Array.isArray(group.Strokes)
-      ? ([...(group.Strokes as Array<Record<string, unknown>>)]).sort(
-        (a, b) => sortableTime(a.Time) - sortableTime(b.Time),
-      )
-      : [];
-
-    for (const stroke of strokes) {
-      const meas = (stroke.Measurement && typeof stroke.Measurement === "object"
-        ? stroke.Measurement
-        : {}) as Record<string, unknown>;
-      const clubName = sanitizeExternalText(String(stroke.Club ?? groupClub), 48) || groupClub;
-      const reducedAccuracy = isReducedAccuracyFlagged(stroke, meas);
-
-      const clubSpeedMs = cleanPositiveNum(meas.ClubSpeed);
-      const ballSpeedMs = cleanPositiveNum(meas.BallSpeed);
-      const carryM = cleanPositiveNum(meas.Carry);
-      const totalM = cleanPositiveNum(meas.Total);
-      const smashFactor = cleanPositiveNum(meas.SmashFactor);
-      const spinRate = cleanPositiveNum(meas.SpinRate);
-      const landAngle = cleanPositiveNum(meas.LandingAngle ?? meas.LandAngle);
-      const launchAngle = cleanSignedNum(meas.LaunchAngle);
-      const attackAngle = cleanSignedNum(meas.AttackAngle);
-      const clubPath = cleanSignedNum(meas.ClubPath);
-      const faceAngle = cleanSignedNum(meas.FaceAngle);
-      const faceToPath = cleanSignedNum(meas.FaceToPath);
-      const carrySideM = cleanSignedNum(meas.CarrySide);
-      const impactOffsetM = cleanSignedNum(meas.ImpactOffset);
-      const impactHeightM = cleanSignedNum(meas.ImpactHeight);
-      const lowPointM = cleanSignedNum(meas.LowPointDistance);
-
-      if (!reducedAccuracy) {
-        if (spinRate !== null) {
-          const list = clubSpinSamples.get(clubName) ?? [];
-          list.push(spinRate);
-          clubSpinSamples.set(clubName, list);
-        }
-        if (launchAngle !== null) {
-          const list = clubLaunchSamples.get(clubName) ?? [];
-          list.push(launchAngle);
-          clubLaunchSamples.set(clubName, list);
-        }
-        if (smashFactor !== null) {
-          const list = clubSmashSamples.get(clubName) ?? [];
-          list.push(smashFactor);
-          clubSmashSamples.set(clubName, list);
-        }
-      }
-
-      tempShots.push({
-        rawLowPointM: lowPointM,
-        row: {
-          user_id: ctx.user.sub,
-          session_id: sessionId,
-          external_shot_id: typeof stroke.Id === "string"
-            ? sanitizeExternalText(stroke.Id, 80)
-            : null,
-          shot_time: parseValidIsoTimestamp(stroke.Time),
-          club_name: clubName,
-          carry_yds: carryM !== null ? round2(carryM * M_TO_YD) : null,
-          total_yds: totalM !== null ? round2(totalM * M_TO_YD) : null,
-          club_speed_mph: clubSpeedMs !== null ? round2(clubSpeedMs * MPS_TO_MPH) : null,
-          ball_speed_mph: ballSpeedMs !== null ? round2(ballSpeedMs * MPS_TO_MPH) : null,
-          smash_factor: smashFactor !== null ? round3(smashFactor) : null,
-          spin_rate_rpm: spinRate !== null ? round2(spinRate) : null,
-          launch_angle_deg: launchAngle !== null ? round2(launchAngle) : null,
-          attack_angle_deg: attackAngle !== null ? round2(attackAngle) : null,
-          club_path_deg: clubPath !== null ? round2(clubPath) : null,
-          face_angle_deg: faceAngle !== null ? round2(faceAngle) : null,
-          face_to_path_deg: faceToPath !== null ? round2(faceToPath) : null,
-          land_angle_deg: landAngle !== null ? round2(landAngle) : null,
-          carry_side_yds: carrySideM !== null ? round2(carrySideM * M_TO_YD) : null,
-          impact_offset_mm: impactOffsetM !== null ? round2(impactOffsetM * M_TO_MM) : null,
-          impact_height_mm: impactHeightM !== null ? round2(impactHeightM * M_TO_MM) : null,
-          low_point_distance_in: lowPointM !== null ? round2(lowPointM * M_TO_IN) : null,
-          mat_fat_risk: "clean_turf",
-          reduced_accuracy: reducedAccuracy,
-          drill_tag: drillTag,
-        },
-      });
-    }
-  }
-
-  const finalShotRows: ParsedShotRow[] = tempShots.map(({ row, rawLowPointM }) => {
-    let matFatRisk: "clean_turf" | "mat_forgiven_heavy" | "turf_fat_risk" = "clean_turf";
-    if (!isDriverOrWood(row.club_name)) {
-      if (rawLowPointM !== null) {
-        if (rawLowPointM < 0) {
-          matFatRisk = "mat_forgiven_heavy";
-        } else if (rawLowPointM < 0.025) {
-          matFatRisk = "turf_fat_risk";
-        }
-      } else {
-        const medSpin = percentile(clubSpinSamples.get(row.club_name) ?? [], 0.5);
-        const medLaunch = percentile(clubLaunchSamples.get(row.club_name) ?? [], 0.5);
-        const medSmash = percentile(clubSmashSamples.get(row.club_name) ?? [], 0.5);
-        const spinDrop = medSpin !== null && row.spin_rate_rpm !== null &&
-          medSpin - row.spin_rate_rpm > 1200;
-        const launchUp = medLaunch !== null && row.launch_angle_deg !== null &&
-          row.launch_angle_deg - medLaunch >= 1.5;
-        const smashDip = medSmash !== null && row.smash_factor !== null &&
-          medSmash - row.smash_factor >= 0.04;
-        if (spinDrop && (launchUp || smashDip)) {
-          matFatRisk = "turf_fat_risk";
-        }
-      }
-    }
-    return { ...row, mat_fat_risk: matFatRisk };
+  const parsed = parseTrackManReportPayload(report, {
+    userId: ctx.user.sub,
+    sessionId,
+    ignoredFacilityRepNames,
+    nowMs,
   });
 
-  const savedShots = finalShotRows.length > 0
-    ? await ctx.db.insert("shots", finalShotRows as unknown as Array<Record<string, unknown>>)
+  const savedShots = parsed.shots.length > 0
+    ? await ctx.db.insert("shots", parsed.shots as unknown as Array<Record<string, unknown>>)
     : [];
 
-  const validShots = finalShotRows.filter((s) => !s.reduced_accuracy);
-  const validCarries = validShots
-    .map((s) => s.carry_yds)
-    .filter((v): v is number => v !== null);
-  const validClubSpeeds = validShots
-    .map((s) => s.club_speed_mph)
-    .filter((v): v is number => v !== null);
+  const shotRecords = parsed.shots as unknown as Array<Record<string, unknown>>;
+  const { validShots, summary } = summarizeIngestedShots(shotRecords);
+  const arcBaselineDeltas = computeArcBaselineDeltas(validShots, activeArcs);
 
-  const queryKey = ref.kind === "activity" ? "a" : "r";
-  const viewParams = new URLSearchParams({
-    session: sessionId,
-    [queryKey]: ref.id,
-  });
-  const savedShotIds = savedShots
-    .map((s) => String(s.id ?? ""))
-    .filter(Boolean)
-    .slice(0, 12);
-  if (savedShotIds.length > 0) {
-    viewParams.set("shots", savedShotIds.join(","));
-  }
-  const visualStudioUrl = `${webBase}/view?${viewParams.toString()}`;
+  const visualStudioUrl = buildVisualStudioUrl(
+    webBase,
+    sessionId,
+    ref.kind,
+    ref.id,
+    savedShots.map((s) => String(s.id ?? "")),
+  );
 
   return {
+    already_ingested: false,
     session_id: sessionId,
     report_uuid: ref.id,
     source_kind: ref.kind,
     env_context: envContext,
     visual_studio_url: visualStudioUrl,
-    summary: {
-      total_shot_count: finalShotRows.length,
-      valid_shot_count: validShots.length,
-      excluded_reduced_accuracy_count: finalShotRows.length - validShots.length,
-      avg_carry_yds: mean(validCarries),
-      avg_club_speed_mph: mean(validClubSpeeds),
-      mat_forgiven_heavy_count: validShots.filter((s) => s.mat_fat_risk === "mat_forgiven_heavy")
-        .length,
-      turf_fat_risk_count: validShots.filter((s) => s.mat_fat_risk === "turf_fat_risk").length,
-    },
+    videos_summary: parsed.videos_summary,
+    arc_baseline_deltas: arcBaselineDeltas,
+    summary,
   };
 }
 
@@ -1302,20 +1218,18 @@ async function runSaveCoachingNote(
     ? "testing"
     : "active";
 
-  const firstTestedAt =
-    parseValidIsoTimestamp(args.first_tested_at) ??
-    (entryType === "feel_cue" ? nowIso : null);
-
-  let retentionVerifiedAt: string | null = null;
+  // Brand-new feel_cue entries MUST start in testing (never keeper_48h) and stamp authoritative server nowIso
   if (entryType === "feel_cue" && status === "keeper_48h") {
-    const testedMs = firstTestedAt ? Date.parse(firstTestedAt) : NaN;
-    if (!Number.isFinite(testedMs) || nowMs - testedMs < RETENTION_WINDOW_MS) {
-      throw new ToolExecutionError(
-        "48-hour cold-start retention gate: feel_cue cannot be promoted to keeper_48h until at least 48 hours have elapsed since first_tested_at",
-      );
-    }
-    retentionVerifiedAt = nowIso;
+    throw new ToolExecutionError(
+      "48-hour cold-start retention gate: new feel_cue entries must start in 'testing' status and can only be promoted to 'keeper_48h' via cue_id update after at least 48 hours have elapsed",
+    );
   }
+
+  const firstTestedAt = entryType === "feel_cue"
+    ? nowIso
+    : parseValidIsoTimestamp(args.first_tested_at);
+
+  const retentionVerifiedAt: string | null = null;
 
   let validatedYtId: string | null = null;
   if (typeof args.youtube_video_id === "string" && args.youtube_video_id.trim() !== "") {
@@ -1450,16 +1364,15 @@ async function runManageProfileAndArc(
       args.arc_type === "mechanical_overhaul";
 
     if (isMechanicalOverhaul) {
-      let currentPhase = typeof args.season_phase === "string" ? args.season_phase : undefined;
-      if (!currentPhase) {
-        const profiles = await ctx.db.select("golfer_profiles", {
-          select: "season_phase",
-          limit: "1",
-        });
-        currentPhase = typeof profiles[0]?.season_phase === "string"
-          ? profiles[0].season_phase
-          : "off_season_rebuild";
-      }
+      const profiles = await ctx.db.select("golfer_profiles", {
+        select: "season_phase",
+        limit: "1",
+      });
+      const persistedPhase = typeof profiles[0]?.season_phase === "string"
+        ? profiles[0].season_phase
+        : undefined;
+      const currentPhase = persistedPhase ??
+        (typeof args.season_phase === "string" ? args.season_phase : "off_season_rebuild");
       if (currentPhase === "in_season_peak" || currentPhase === "tournament_week") {
         throw new ToolExecutionError(
           `Blocked by season_phase lockout: mechanical arc overhauls are prohibited during ${currentPhase}`,

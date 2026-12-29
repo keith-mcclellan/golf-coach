@@ -30,7 +30,7 @@ jobs:
       - name: Configure GitHub Pages
         uses: actions/configure-pages@v5
 
-      - name: Inject public Supabase config and rewrite CSP connect-src origin
+      - name: Inject public Supabase config and rewrite CSP Supabase origins across all web HTML pages
         env:
           PUBLIC_SUPABASE_URL: ${{ vars.SUPABASE_URL }}
           PUBLIC_SUPABASE_ANON_KEY: ${{ vars.SUPABASE_ANON_KEY }}
@@ -60,18 +60,28 @@ jobs:
           )
           pathlib.Path("web/config.js").write_text(config_js, encoding="utf-8")
 
-          for html_rel in ["web/index.html", "web/oauth/consent/index.html"]:
-              html_path = pathlib.Path(html_rel)
+          html_files = sorted(pathlib.Path("web").rglob("*.html"))
+          if not html_files:
+              print("ERROR: No HTML files found under web/", file=sys.stderr)
+              sys.exit(1)
+
+          for html_path in html_files:
               content = html_path.read_text(encoding="utf-8")
               updated, count = re.subn(
-                  r"connect-src\s+'self'\s+https://[^;\"']+",
-                  f"connect-src 'self' {origin}",
+                  r"(connect-src\s+'self'\s+)https://[^\s;\"']+",
+                  rf"\1{origin}",
                   content,
                   count=1,
               )
               if count != 1:
-                  print(f"ERROR: Failed to rewrite CSP connect-src in {html_rel}", file=sys.stderr)
+                  print(f"ERROR: Failed to rewrite CSP connect-src in {html_path}", file=sys.stderr)
                   sys.exit(1)
+              updated = re.sub(
+                  r"(img-src\s+[^;\"]*?)https://[a-z0-9-]+\.supabase\.co",
+                  rf"\1{origin}",
+                  updated,
+                  count=1,
+              )
               html_path.write_text(updated, encoding="utf-8")
           PY
 

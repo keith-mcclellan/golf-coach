@@ -1795,3 +1795,141 @@ test("ingest_trackman_session accepts bare UUID, applies Mat-Lie spin-drop fallb
   assert.ok(parsed.visual_studio_url.startsWith(`${altBaseUrl}/view?`));
   assert.equal(savedShots[2].mat_fat_risk, "turf_fat_risk");
 });
+
+test("P0-3 regression: manage_profile_and_arc queries persisted golfer_profiles.season_phase and rejects caller-spoofed off_season_rebuild bypass during tournament_week", async () => {
+  const { handleMcpRequest } = await loadProtocolModule();
+  const { jwks, signJwt } = await createEs256TestKeypair();
+  const token = await signJwt({});
+
+  const { fetchImpl, calls } = createMockFetch(jwks, (url, method) => {
+    if (url.includes("/rest/v1/golfer_profiles") && method === "GET") {
+      return new Response(JSON.stringify([{ season_phase: "tournament_week" }]), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    }
+    return undefined;
+  });
+
+  const res = await handleMcpRequest(
+    new Request(`${SUPABASE_URL}/functions/v1/mcp`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 601,
+        method: "tools/call",
+        params: {
+          name: "manage_profile_and_arc",
+          arguments: {
+            action: "upsert_arc",
+            slot: "primary_impact",
+            is_mechanical_overhaul: true,
+            season_phase: "off_season_rebuild", // caller attempts to spoof bypass!
+            title: "Overhaul",
+          },
+        },
+      }),
+    }),
+    {
+      supabaseUrl: SUPABASE_URL,
+      supabaseAnonKey: SUPABASE_ANON_KEY,
+      webAppBaseUrl: WEB_APP_BASE_URL,
+      fetchImpl,
+    },
+  );
+  const body = await res.json();
+  assert.equal(body.result.isError, true);
+  assert.match(body.result.content[0].text, /season_phase lockout.*tournament_week/i);
+  assert.equal(
+    calls.filter((c) => c.url.includes("/rest/v1/coaching_arcs") && c.method === "POST").length,
+    0,
+    "Must never insert mechanical overhaul arc when DB season_phase is tournament_week",
+  );
+});
+
+test("P1-6 regression: save_coaching_note rejects keeper_48h on new feel_cue INSERT even with backdated first_tested_at and forces first_tested_at = nowIso", async () => {
+  const { handleMcpRequest } = await loadProtocolModule();
+  const { jwks, signJwt } = await createEs256TestKeypair();
+  const fixedNowMs = Date.parse("2026-12-29T18:00:00.000Z");
+  const fixedNowSec = Math.floor(fixedNowMs / 1000);
+  const token = await signJwt({ iat: fixedNowSec - 10, exp: fixedNowSec + 3600 });
+
+  let insertedRow: Record<string, unknown> | null = null;
+  const { fetchImpl, calls } = createMockFetch(jwks, (url, method, _headers, bodyText) => {
+    if (url.includes("/rest/v1/coaching_journal") && method === "POST") {
+      insertedRow = JSON.parse(bodyText ?? "{}");
+      return new Response(JSON.stringify([{ id: "new-cue-1", ...insertedRow }]), {
+        status: 201,
+        headers: { "content-type": "application/json" },
+      });
+    }
+    return undefined;
+  });
+
+  const config = {
+    supabaseUrl: SUPABASE_URL,
+    supabaseAnonKey: SUPABASE_ANON_KEY,
+    webAppBaseUrl: WEB_APP_BASE_URL,
+    fetchImpl,
+    now: () => fixedNowMs,
+  };
+
+  // 1) Attempting keeper_48h on brand-new feel_cue INSERT with backdated first_tested_at MUST be rejected!
+  const bypassRes = await handleMcpRequest(
+    new Request(`${SUPABASE_URL}/functions/v1/mcp`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 602,
+        method: "tools/call",
+        params: {
+          name: "save_coaching_note",
+          arguments: {
+            entry_type: "feel_cue",
+            content: "Cue",
+            status: "keeper_48h",
+            first_tested_at: "2020-01-01T00:00:00Z",
+          },
+        },
+      }),
+    }),
+    config,
+  );
+  const bypassBody = await bypassRes.json();
+  assert.equal(bypassBody.result.isError, true);
+  assert.match(bypassBody.result.content[0].text, /48-hour cold-start retention gate/i);
+  assert.equal(
+    calls.filter((c) => c.url.includes("/rest/v1/coaching_journal") && c.method === "POST").length,
+    0,
+  );
+
+  // 2) Creating a new feel_cue in 'testing' MUST ignore caller-supplied backdated first_tested_at and stamp nowIso!
+  const okRes = await handleMcpRequest(
+    new Request(`${SUPABASE_URL}/functions/v1/mcp`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 603,
+        method: "tools/call",
+        params: {
+          name: "save_coaching_note",
+          arguments: {
+            entry_type: "feel_cue",
+            content: "Brush grass past ball",
+            status: "testing",
+            first_tested_at: "2020-01-01T00:00:00Z",
+          },
+        },
+      }),
+    }),
+    config,
+  );
+  const okBody = await okRes.json();
+  assert.equal(okBody.result.isError, false);
+  assert.ok(insertedRow);
+  assert.equal(insertedRow.first_tested_at, new Date(fixedNowMs).toISOString());
+  assert.equal(insertedRow.retention_verified_at, null);
+});

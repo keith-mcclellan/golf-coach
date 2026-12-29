@@ -15,6 +15,7 @@ function walkFiles(dir: string): string[] {
   if (!fs.existsSync(dir)) return [];
   const results: string[] = [];
   for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+    if (entry.name === "__pycache__" || entry.name.endsWith(".pyc")) continue;
     const full = path.join(dir, entry.name);
     if (entry.isDirectory()) {
       results.push(...walkFiles(full));
@@ -123,7 +124,19 @@ test("static scan: every HTML page in web/ has a strict Content-Security-Policy 
     const csp = cspMatch[1] ?? cspMatch[2] ?? "";
     assert.match(csp, /object-src\s+'none'/i, `Missing object-src 'none' in ${file}`);
     assert.match(csp, /base-uri\s+'none'/i, `Missing base-uri 'none' in ${file}`);
-    assert.doesNotMatch(csp, /unsafe-inline|unsafe-eval/i, `Unsafe CSP directive in ${file}`);
+    assert.doesNotMatch(
+      csp,
+      /unsafe-inline|(?<!wasm-)unsafe-eval/i,
+      `Unsafe CSP directive in ${file}`,
+    );
+    const relPath = path.relative(REPO_ROOT, file).replace(/\\/g, "/");
+    if (relPath !== "web/view/index.html") {
+      assert.doesNotMatch(
+        csp,
+        /wasm-unsafe-eval/i,
+        `wasm-unsafe-eval is only permitted on web/view/index.html, found in ${relPath}`,
+      );
+    }
   }
 });
 
