@@ -1,0 +1,85 @@
+name: Deploy Static Web App to GitHub Pages
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "web/**"
+      - ".github/workflows/pages.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  build-and-deploy:
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Configure GitHub Pages
+        uses: actions/configure-pages@v5
+
+      - name: Inject public Supabase config and rewrite CSP connect-src origin
+        env:
+          PUBLIC_SUPABASE_URL: ${{ vars.SUPABASE_URL }}
+          PUBLIC_SUPABASE_ANON_KEY: ${{ vars.SUPABASE_ANON_KEY }}
+        run: |
+          python3 - <<'PY'
+          import json, os, pathlib, re, sys, urllib.parse
+
+          url = (os.environ.get("PUBLIC_SUPABASE_URL") or "https://agqjpytysbszxbidloen.supabase.co").strip().rstrip("/")
+          anon_key = (os.environ.get("PUBLIC_SUPABASE_ANON_KEY") or "").strip()
+
+          if not anon_key:
+              print("ERROR: Repository variable SUPABASE_ANON_KEY (public anon key) must be set before deploying Pages.", file=sys.stderr)
+              sys.exit(1)
+
+          parsed = urllib.parse.urlparse(url)
+          if parsed.scheme != "https" or not parsed.netloc:
+              print(f"ERROR: SUPABASE_URL must be a valid https:// URL, got: {url}", file=sys.stderr)
+              sys.exit(1)
+          origin = f"{parsed.scheme}://{parsed.netloc}"
+
+          config_js = (
+              "// Auto-configured public client settings during GitHub Pages build.\n"
+              "export const APP_CONFIG = Object.freeze({\n"
+              f"  SUPABASE_URL: {json.dumps(url)},\n"
+              f"  SUPABASE_ANON_KEY: {json.dumps(anon_key)},\n"
+              "});\n"
+          )
+          pathlib.Path("web/config.js").write_text(config_js, encoding="utf-8")
+
+          for html_rel in ["web/index.html", "web/oauth/consent/index.html"]:
+              html_path = pathlib.Path(html_rel)
+              content = html_path.read_text(encoding="utf-8")
+              updated, count = re.subn(
+                  r"connect-src\s+'self'\s+https://[^;\"']+",
+                  f"connect-src 'self' {origin}",
+                  content,
+                  count=1,
+              )
+              if count != 1:
+                  print(f"ERROR: Failed to rewrite CSP connect-src in {html_rel}", file=sys.stderr)
+                  sys.exit(1)
+              html_path.write_text(updated, encoding="utf-8")
+          PY
+
+      - name: Upload static web artifact
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: web
+
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4

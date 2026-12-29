@@ -1,0 +1,114 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self' https://agqjpytysbszxbidloen.supabase.co; form-action 'self'; object-src 'none'; base-uri 'none';"
+    />
+    <title>Authorize Access — Holistic Golf Coach</title>
+    <link rel="stylesheet" href="../../styles.css" />
+    <script type="module" src="./consent.js"></script>
+  </head>
+  <body>
+    <div class="page-shell">
+      <header class="site-header">
+        <p class="eyebrow">OAuth 2.1 Authorization</p>
+        <h1>Connect Your Coaching Client</h1>
+        <p class="muted">
+          Sign in with your allowlisted account to review and approve requested MCP permissions.
+        </p>
+      </header>
+
+      <main>
+        <div
+          id="status-banner"
+          class="alert-region"
+          role="status"
+          aria-live="polite"
+          hidden
+        ></div>
+
+        <section id="signin-section" class="card" aria-labelledby="signin-heading">
+          <h2 id="signin-heading">Sign In</h2>
+          <form id="signin-form" novalidate>
+            <div class="field-group">
+              <label for="email-input">Email address</label>
+              <input
+                id="email-input"
+                name="email"
+                type="email"
+                autocomplete="email"
+                autocorrect="off"
+                autocapitalize="none"
+                spellcheck="false"
+                required
+                aria-invalid="false"
+                aria-describedby="email-error"
+              />
+              <p id="email-error" class="field-error" aria-live="polite"></p>
+            </div>
+
+            <div class="field-group">
+              <label for="otp-input">One-time verification code</label>
+              <input
+                id="otp-input"
+                name="otp"
+                type="text"
+                inputmode="numeric"
+                autocomplete="one-time-code"
+                autocorrect="off"
+                autocapitalize="none"
+                spellcheck="false"
+                pattern="[0-9]{6,8}"
+                aria-invalid="false"
+                aria-describedby="otp-error"
+              />
+              <p id="otp-error" class="field-error" aria-live="polite"></p>
+            </div>
+
+            <div class="button-row">
+              <button id="send-code-btn" type="button" class="btn-secondary">
+                Send Verification Code
+              </button>
+              <button id="verify-code-btn" type="submit" class="btn-primary">
+                Verify &amp; Continue
+              </button>
+            </div>
+          </form>
+        </section>
+
+        <section id="consent-section" class="card" aria-labelledby="consent-heading" hidden>
+          <h2 id="consent-heading">Review Access Request</h2>
+          <p>
+            Application: <strong id="client-name">Unknown Client</strong>
+          </p>
+          <p class="muted" id="signed-in-account"></p>
+
+          <div>
+            <strong>Requested permissions:</strong>
+            <ul id="scope-list" class="scope-list"></ul>
+          </div>
+
+          <p class="security-notice">
+            Third-party OAuth clients can read your coaching folder and log sessions/notes under your
+            Row-Level Security identity, and are strictly blocked from modifying teammate links or
+            locked coaching focus rules.
+          </p>
+
+          <form id="consent-form" novalidate>
+            <div class="button-row">
+              <button id="approve-btn" type="submit" data-action="approve" class="btn-primary">
+                Approve Access
+              </button>
+              <button id="deny-btn" type="button" data-action="deny" class="btn-danger">
+                Deny
+              </button>
+            </div>
+          </form>
+        </section>
+      </main>
+    </div>
+  </body>
+</html>

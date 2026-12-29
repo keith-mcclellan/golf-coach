@@ -1,0 +1,33 @@
+# Local private archive & loop state (raw transcripts, personal docs/media, scraped HTML)
+.local_archive/
+state/
+supabase/.temp/
+
+# Personal TrackMan exports & media
+trackman_export_*.json
+*.mp4
+*.mov
+
+# Python
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+
+# Secrets & environment
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+service-account*.json
+
+# macOS / Editors
+.DS_Store
+.vscode/
+.idea/
+.trash/

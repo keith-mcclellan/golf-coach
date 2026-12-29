@@ -1,0 +1,40 @@
+name: Supabase Keepalive Ping (Every 4 Days)
+
+on:
+  schedule:
+    - cron: "17 9 */4 * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  keepalive:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Ping Supabase keepalive Edge Function
+        env:
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          KEEPALIVE_SECRET: ${{ secrets.KEEPALIVE_SECRET }}
+        run: |
+          if [ -z "$SUPABASE_URL" ] || [ -z "$KEEPALIVE_SECRET" ]; then
+            echo "Missing SUPABASE_URL or KEEPALIVE_SECRET repository secret." >&2
+            exit 1
+          fi
+          BASE_URL="${SUPABASE_URL%/}"
+          BODY_FILE="$(mktemp)"
+          HTTP_CODE="$(curl -sS --max-time 20 -o "$BODY_FILE" -w "%{http_code}" \
+            -X POST "${BASE_URL}/functions/v1/keepalive" \
+            -H "x-keepalive-secret: ${KEEPALIVE_SECRET}" \
+            -H "accept: application/json")"
+          cat "$BODY_FILE"
+          echo ""
+          if [ "$HTTP_CODE" -ne 200 ]; then
+            echo "Keepalive failed with HTTP ${HTTP_CODE}" >&2
+            exit 1
+          fi
+          python3 - "$BODY_FILE" <<'PY'
+          import json, sys
+          data = json.load(open(sys.argv[1], "r", encoding="utf-8"))
+          assert data.get("ok") is True and data.get("db") == "alive", f"Unexpected payload: {data}"
+          PY

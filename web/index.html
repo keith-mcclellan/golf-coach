@@ -1,0 +1,45 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self' https://agqjpytysbszxbidloen.supabase.co; form-action 'self'; object-src 'none'; base-uri 'none';"
+    />
+    <title>Holistic Golf Coach</title>
+    <link rel="stylesheet" href="./styles.css" />
+  </head>
+  <body>
+    <div class="page-shell">
+      <header class="site-header">
+        <p class="eyebrow">Holistic Golf Coach</p>
+        <h1>Player Portal &amp; OAuth Companion</h1>
+        <p class="muted">
+          Multi-user golf coaching workspace backed by Supabase Row-Level Security and remote MCP.
+        </p>
+      </header>
+
+      <main>
+        <section class="card" aria-labelledby="routes-heading">
+          <h2 id="routes-heading">Available Routes</h2>
+          <nav class="nav-grid" aria-label="Primary application routes">
+            <a class="nav-tile" href="./oauth/consent/">
+              <span>OAuth 2.1 Consent</span>
+              <span class="nav-tile-desc">Authorize remote MCP clients securely via PKCE.</span>
+            </a>
+          </nav>
+        </section>
+
+        <section class="card" aria-labelledby="security-heading">
+          <h2 id="security-heading">Security Architecture</h2>
+          <p class="security-notice">
+            All player data is isolated per authenticated user via PostgreSQL and Storage Row-Level
+            Security. Sensitive team sharing links and locked coaching focus rules can only be edited
+            from a direct first-party browser session.
+          </p>
+        </section>
+      </main>
+    </div>
+  </body>
+</html>
