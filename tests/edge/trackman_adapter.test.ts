@@ -887,6 +887,7 @@ test("/batch-import supports trackman_practice (caps, dedup, imperial sanitizati
     ok: true,
     import_type: "trackman_rounds",
     rounds_saved: 1,
+    rounds_upgraded: 0,
     shots_saved: 1,
     skipped_duplicates: 2,
   });

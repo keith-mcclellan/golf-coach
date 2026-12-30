@@ -971,7 +971,14 @@ async function runIngestTrackManSession(
     );
   }
 
-  let roundsResult: { rounds_saved: number; shots_saved: number; skipped_duplicates: number } | null = null;
+  let roundsResult:
+    | {
+      rounds_saved: number;
+      rounds_upgraded: number;
+      shots_saved: number;
+      skipped_duplicates: number;
+    }
+    | null = null;
   let practiceResult: { sessions_saved: number; shots_saved: number; skipped_duplicates: number } | null = null;
 
   if (hasRoundsBatch || hasPracticeBatch) {

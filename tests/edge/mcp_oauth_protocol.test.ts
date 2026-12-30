@@ -2294,3 +2294,143 @@ test("save_coaching_note(entry_type='youtube_chunks') upserts sanitized transcri
   );
   assert.equal((await badRes.json()).result.isError, true);
 });
+
+test("ingest_trackman_session upgrades existing 0-shot scorecard rounds with full shot telemetry without creating duplicates", async () => {
+  const { handleMcpRequest } = await loadProtocolModule();
+  const { jwks, signJwt } = await createEs256TestKeypair();
+  const token = await signJwt({});
+
+  const patchedRounds: Array<{ url: string; body: Record<string, unknown> }> = [];
+  const insertedRounds: Array<Record<string, unknown>> = [];
+  const insertedRoundShots: Array<Record<string, unknown>> = [];
+
+  const existingScorecardIdMatch = "vr-existing-same-id";
+  const existingScorecardDateMatch = "vr-existing-date-match";
+  const existingAlreadyPopulated = "vr-already-full";
+
+  const { fetchImpl } = createMockFetch(jwks, (url, method, _headers, bodyText) => {
+    if (url.includes("/rest/v1/virtual_rounds") && method === "GET") {
+      if (url.includes("external_round_id=eq.tm-round-same")) {
+        return new Response(
+          JSON.stringify([{ id: existingScorecardIdMatch, external_round_id: "tm-round-same" }]),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (url.includes("external_round_id=eq.tm-round-already-full")) {
+        return new Response(
+          JSON.stringify([{ id: existingAlreadyPopulated, external_round_id: "tm-round-already-full" }]),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (url.includes("course_name=eq.Pinehurst") && url.includes("gross_score=eq.84")) {
+        return new Response(
+          JSON.stringify([
+            {
+              id: existingScorecardDateMatch,
+              external_round_id: "scorecard-2026-12-29-pinehurst-84",
+              course_name: "Pinehurst No.2",
+              gross_score: 84,
+              played_at: "2026-12-29T20:20:00Z",
+            },
+          ]),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      return new Response(JSON.stringify([]), { status: 200, headers: { "content-type": "application/json" } });
+    }
+    if (url.includes("/rest/v1/round_shots") && method === "GET") {
+      if (url.includes(`round_id=eq.${existingAlreadyPopulated}`)) {
+        return new Response(JSON.stringify([{ id: "rs-existing-1" }]), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      return new Response(JSON.stringify([]), { status: 200, headers: { "content-type": "application/json" } });
+    }
+    if (url.includes("/rest/v1/virtual_rounds") && method === "PATCH") {
+      const parsed = JSON.parse(bodyText ?? "{}");
+      patchedRounds.push({ url, body: parsed });
+      return new Response(JSON.stringify([{ id: "patched", ...parsed }]), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    }
+    if (url.includes("/rest/v1/virtual_rounds") && method === "POST") {
+      const parsed = JSON.parse(bodyText ?? "{}");
+      insertedRounds.push(parsed);
+      return new Response(JSON.stringify([{ id: `vr-new-${insertedRounds.length}`, ...parsed }]), {
+        status: 201,
+        headers: { "content-type": "application/json" },
+      });
+    }
+    if (url.includes("/rest/v1/round_shots") && method === "POST") {
+      const rows = JSON.parse(bodyText ?? "[]");
+      insertedRoundShots.push(...rows);
+      return new Response(JSON.stringify(rows), { status: 201, headers: { "content-type": "application/json" } });
+    }
+    return undefined;
+  });
+
+  const res = await handleMcpRequest(
+    new Request(`${SUPABASE_URL}/functions/v1/mcp`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 705,
+        method: "tools/call",
+        params: {
+          name: "ingest_trackman_session",
+          arguments: {
+            rounds: [
+              // 1) Same external_round_id, existing row has 0 shots -> MUST upgrade, NOT skip!
+              {
+                external_round_id: "tm-round-same",
+                course_name: "Pinehurst No.2",
+                tee_name: "Tufts",
+                gross_score: 98,
+                played_at: "2026-12-29T21:05:00Z",
+                shots: [{ hole_no: 1, shot_no: 1, club: "Driver", start_dist_yds: 376, end_dist_yds: 135 }],
+              },
+              // 2) Different external_round_id, matches existing 0-shot scorecard by course+score+date -> MUST upgrade!
+              {
+                external_round_id: "tm-real-b64-id-for-84",
+                course_name: "Pinehurst No.2",
+                tee_name: "Tufts",
+                gross_score: 84,
+                played_at: "2026-12-29T20:20:00Z",
+                shots: [{ hole_no: 1, shot_no: 1, club: "Driver", start_dist_yds: 376, end_dist_yds: 120 }],
+              },
+              // 3) Same external_round_id, existing row ALREADY has shots -> MUST skip as duplicate!
+              {
+                external_round_id: "tm-round-already-full",
+                course_name: "Pinehurst No.2",
+                gross_score: 83,
+                played_at: "2026-12-27T18:00:00Z",
+                shots: [{ hole_no: 1, shot_no: 1, club: "Driver", start_dist_yds: 376, end_dist_yds: 130 }],
+              },
+            ],
+          },
+        },
+      }),
+    }),
+    {
+      supabaseUrl: SUPABASE_URL,
+      supabaseAnonKey: SUPABASE_ANON_KEY,
+      webAppBaseUrl: WEB_APP_BASE_URL,
+      fetchImpl,
+    },
+  );
+  const body = await res.json();
+  assert.equal(body.result.isError, false);
+  const out = JSON.parse(body.result.content[0].text);
+  assert.equal(insertedRounds.length, 0, "Zero duplicate virtual_rounds inserts should occur");
+  assert.equal(patchedRounds.length, 2, "Both 0-shot scorecards should be upgraded in place");
+  assert.equal(patchedRounds[1].body.external_round_id, "tm-real-b64-id-for-84");
+  assert.equal(insertedRoundShots.length, 2);
+  assert.equal(insertedRoundShots[0].round_id, existingScorecardIdMatch);
+  assert.equal(insertedRoundShots[1].round_id, existingScorecardDateMatch);
+  assert.equal(out.rounds_result.rounds_upgraded, 2);
+  assert.equal(out.rounds_result.shots_saved, 2);
+  assert.equal(out.rounds_result.skipped_duplicates, 1);
+});

@@ -25,12 +25,12 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Run Edge MCP, Security, SQL Migration, and Web Test Suites
-        run: node --test tests/edge/*.test.ts tests/sql/*.test.ts tests/web/*.test.mjs
+      - name: Run Edge MCP, Security, SQL Migration, Web, and Extension Test Suites
+        run: node --test tests/edge/*.test.ts tests/sql/*.test.ts tests/web/*.test.mjs tests/extension/*.test.mjs
 
-      - name: Verify Static Web JS Syntax
+      - name: Verify Static Web and Extension JS Syntax
         run: |
-          for file in web/config.js web/oauth/consent/consent.js web/matrix/matrix.js web/view/calibration.js web/view/view.js; do
+          for file in web/config.js web/oauth/consent/consent.js web/matrix/matrix.js web/view/calibration.js web/view/view.js extension/background.js extension/lib/trackman_sync.js extension/popup/popup.js; do
             node --check "$file"
           done
 

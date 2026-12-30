@@ -378,7 +378,12 @@ export async function ingestTrackManRoundsBatch(
   rounds: unknown,
   nowIso: string,
   options: { maxRounds?: number; maxShotsPerRound?: number } = {},
-): Promise<{ rounds_saved: number; shots_saved: number; skipped_duplicates: number }> {
+): Promise<{
+  rounds_saved: number;
+  rounds_upgraded: number;
+  shots_saved: number;
+  skipped_duplicates: number;
+}> {
   const maxRounds = options.maxRounds ?? DEFAULT_MAX_BATCH_ROUNDS;
   const maxShotsPerRound = options.maxShotsPerRound ?? DEFAULT_MAX_SHOTS_PER_ROUND;
 
@@ -390,6 +395,7 @@ export async function ingestTrackManRoundsBatch(
   }
 
   let roundsSaved = 0;
+  let roundsUpgraded = 0;
   let shotsSaved = 0;
   let skippedDuplicates = 0;
   const seenExternalRoundIds = new Set<string>();
@@ -403,7 +409,8 @@ export async function ingestTrackManRoundsBatch(
     if (!courseName) {
       throw new BatchIngestValidationError("missing_course_name", "Each round requires course_name");
     }
-    if (Array.isArray(round.shots) && round.shots.length > maxShotsPerRound) {
+    const incomingShots = Array.isArray(round.shots) ? round.shots : [];
+    if (incomingShots.length > maxShotsPerRound) {
       throw new BatchIngestValidationError(
         "too_many_shots",
         `Each round may contain at most ${maxShotsPerRound} shots`,
@@ -414,6 +421,15 @@ export async function ingestTrackManRoundsBatch(
       typeof round.external_round_id === "string" && round.external_round_id.trim() !== ""
         ? sanitizeExternalText(round.external_round_id, 80) || null
         : null;
+    const envContext = round.env_context === "outdoor_grass" ? "outdoor_grass" : "indoor_mat";
+    const grossScore = typeof round.gross_score === "number" && Number.isInteger(round.gross_score)
+      ? round.gross_score
+      : null;
+    const playedAtIso = parseValidTimestampOrFallback(round.played_at, nowIso);
+    const teeName = sanitizeExternalText(String(round.tee_name ?? ""), 48);
+    const puttingSettings = sanitizePuttingSettingsJson(round.putting_settings_json);
+
+    let upgradeRoundId: string | null = null;
 
     if (externalRoundId) {
       if (seenExternalRoundIds.has(externalRoundId)) {
@@ -427,37 +443,96 @@ export async function ingestTrackManRoundsBatch(
       });
       seenExternalRoundIds.add(externalRoundId);
       if (existingRounds.length > 0) {
-        skippedDuplicates += 1;
-        continue;
+        const existingId = String(existingRounds[0]?.id ?? "");
+        if (existingId && incomingShots.length > 0) {
+          const existingShots = await db.select("round_shots", {
+            select: "id",
+            round_id: `eq.${existingId}`,
+            limit: "1",
+          });
+          if (existingShots.length === 0) {
+            upgradeRoundId = existingId;
+          } else {
+            skippedDuplicates += 1;
+            continue;
+          }
+        } else {
+          skippedDuplicates += 1;
+          continue;
+        }
       }
     }
 
-    const envContext = round.env_context === "outdoor_grass" ? "outdoor_grass" : "indoor_mat";
-    const grossScore = typeof round.gross_score === "number" && Number.isInteger(round.gross_score)
-      ? round.gross_score
-      : null;
-
-    const roundRow: Record<string, unknown> = {
-      user_id: userId,
-      external_round_id: externalRoundId,
-      course_name: courseName,
-      tee_name: sanitizeExternalText(String(round.tee_name ?? ""), 48),
-      env_context: envContext,
-      gross_score: grossScore,
-      played_at: parseValidTimestampOrFallback(round.played_at, nowIso),
-    };
-    const puttingSettings = sanitizePuttingSettingsJson(round.putting_settings_json);
-    if (Object.keys(puttingSettings).length > 0) {
-      roundRow.putting_settings_json = puttingSettings;
+    // If not matched by external_round_id and incoming round has shot telemetry, check whether a
+    // 0-shot scorecard row exists for the same course + gross_score within ±24 hours so we enrich
+    // it in place rather than creating a duplicate virtual_rounds row.
+    if (!upgradeRoundId && incomingShots.length > 0 && grossScore !== null) {
+      const candidates = await db.select("virtual_rounds", {
+        select: "id,external_round_id,played_at",
+        course_name: `eq.${courseName}`,
+        gross_score: `eq.${grossScore}`,
+        limit: "5",
+      });
+      const incomingMs = Date.parse(playedAtIso);
+      for (const cand of candidates) {
+        const candId = String(cand.id ?? "");
+        if (!candId) continue;
+        const candMs = typeof cand.played_at === "string" ? Date.parse(cand.played_at) : NaN;
+        if (
+          Number.isFinite(incomingMs) &&
+          Number.isFinite(candMs) &&
+          Math.abs(incomingMs - candMs) > 24 * 3600 * 1000
+        ) {
+          continue;
+        }
+        const candShots = await db.select("round_shots", {
+          select: "id",
+          round_id: `eq.${candId}`,
+          limit: "1",
+        });
+        if (candShots.length === 0) {
+          upgradeRoundId = candId;
+          break;
+        }
+      }
     }
 
-    const insertedRound = await db.insert("virtual_rounds", roundRow);
-    roundsSaved += 1;
+    let roundId = "";
+    if (upgradeRoundId) {
+      const patch: Record<string, unknown> = {
+        tee_name: teeName,
+        env_context: envContext,
+        gross_score: grossScore,
+        played_at: playedAtIso,
+      };
+      if (externalRoundId) patch.external_round_id = externalRoundId;
+      if (Object.keys(puttingSettings).length > 0) {
+        patch.putting_settings_json = puttingSettings;
+      }
+      await db.update("virtual_rounds", patch, { id: `eq.${upgradeRoundId}` });
+      roundId = upgradeRoundId;
+      roundsUpgraded += 1;
+    } else {
+      const roundRow: Record<string, unknown> = {
+        user_id: userId,
+        external_round_id: externalRoundId,
+        course_name: courseName,
+        tee_name: teeName,
+        env_context: envContext,
+        gross_score: grossScore,
+        played_at: playedAtIso,
+      };
+      if (Object.keys(puttingSettings).length > 0) {
+        roundRow.putting_settings_json = puttingSettings;
+      }
+      const insertedRound = await db.insert("virtual_rounds", roundRow);
+      roundsSaved += 1;
+      roundId = String(insertedRound[0]?.id ?? "");
+    }
 
-    const roundId = String(insertedRound[0]?.id ?? "");
-    if (Array.isArray(round.shots) && round.shots.length > 0 && roundId) {
+    if (incomingShots.length > 0 && roundId) {
       const shotRows: Array<Record<string, unknown>> = [];
-      for (const rawShot of round.shots) {
+      for (const rawShot of incomingShots) {
         if (!rawShot || typeof rawShot !== "object" || Array.isArray(rawShot)) {
           throw new BatchIngestValidationError(
             "invalid_round_shot",
@@ -507,6 +582,7 @@ export async function ingestTrackManRoundsBatch(
 
   return {
     rounds_saved: roundsSaved,
+    rounds_upgraded: roundsUpgraded,
     shots_saved: shotsSaved,
     skipped_duplicates: skippedDuplicates,
   };
