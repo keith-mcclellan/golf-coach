@@ -119,7 +119,8 @@ function initVisualStudio() {
 
   // Shared application state
   const blockedByFraming = isFramedWindow(window);
-  let session = { access_token: "", user_id: "", email: "" };
+  let session = { access_token: "", refresh_token: "", user_id: "", email: "" };
+  let inflightRefresh = null;
   let urlContext = { sessionId: null, shotIds: [] };
   let localObjectUrl = "";
   let strokes = [];
@@ -165,6 +166,7 @@ function initVisualStudio() {
       if (saved && typeof saved.access_token === "string" && saved.access_token) {
         session = {
           access_token: saved.access_token,
+          refresh_token: typeof saved.refresh_token === "string" ? saved.refresh_token : "",
           user_id: typeof saved.user_id === "string" ? saved.user_id : "",
           email: typeof saved.email === "string" ? saved.email : "",
         };
@@ -245,7 +247,41 @@ function initVisualStudio() {
     if (ids.length > 0) targetShotIdSelect.value = ids[0];
   }
 
-  async function supabaseRequest(pathAndQuery, options = {}) {
+  async function tryRefreshSession() {
+    if (!session.refresh_token) return false;
+    if (inflightRefresh) return await inflightRefresh;
+    inflightRefresh = (async () => {
+      try {
+        const res = await fetch(`${APP_CONFIG.SUPABASE_URL}/auth/v1/token?grant_type=refresh_token`, {
+          method: "POST",
+          headers: {
+            apikey: APP_CONFIG.SUPABASE_ANON_KEY,
+            "content-type": "application/json",
+            accept: "application/json",
+          },
+          body: JSON.stringify({ refresh_token: session.refresh_token }),
+          credentials: "omit",
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok || !data.access_token) return false;
+        session = {
+          access_token: data.access_token,
+          refresh_token: typeof data.refresh_token === "string" ? data.refresh_token : session.refresh_token,
+          user_id: data.user?.id || session.user_id,
+          email: data.user?.email || session.email,
+        };
+        saveSession();
+        return true;
+      } catch {
+        return false;
+      } finally {
+        inflightRefresh = null;
+      }
+    })();
+    return await inflightRefresh;
+  }
+
+  async function supabaseRequest(pathAndQuery, options = {}, isRetry = false) {
     if (!APP_CONFIG.SUPABASE_URL || !APP_CONFIG.SUPABASE_ANON_KEY) {
       throw new Error("Supabase public configuration is not set.");
     }
@@ -255,11 +291,15 @@ function initVisualStudio() {
     const headers = new Headers(options.headers || {});
     headers.set("apikey", APP_CONFIG.SUPABASE_ANON_KEY);
     headers.set("authorization", `Bearer ${session.access_token}`);
-    return await fetch(`${APP_CONFIG.SUPABASE_URL}${pathAndQuery}`, {
+    const res = await fetch(`${APP_CONFIG.SUPABASE_URL}${pathAndQuery}`, {
       ...options,
       headers,
       credentials: "omit",
     });
+    if (res.status === 401 && !isRetry && (await tryRefreshSession())) {
+      return await supabaseRequest(pathAndQuery, options, true);
+    }
+    return res;
   }
 
   // =========================================================================
@@ -1439,6 +1479,7 @@ function initVisualStudio() {
       if (viewPasswordInput) viewPasswordInput.value = "";
       session = {
         access_token: data.access_token,
+        refresh_token: typeof data.refresh_token === "string" ? data.refresh_token : "",
         user_id: data.user?.id || "",
         email: data.user?.email || email,
       };
@@ -1451,7 +1492,7 @@ function initVisualStudio() {
   });
 
   viewSignoutBtn?.addEventListener("click", () => {
-    session = { access_token: "", user_id: "", email: "" };
+    session = { access_token: "", refresh_token: "", user_id: "", email: "" };
     saveSession();
     setBanner("Signed out.", "info");
   });

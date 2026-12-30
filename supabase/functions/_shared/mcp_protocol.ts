@@ -83,18 +83,23 @@ function unauthorizedMcpResponse(
   supabaseUrl: string,
   detail: string,
   method = "POST",
+  oauthError?: "invalid_token",
 ): Response {
   const metadataUrl = getResourceMetadataUrl(supabaseUrl);
+  const safeDetail = detail.replace(/["\\\r\n]+/g, " ").trim() || "Authentication required";
+  const wwwAuth = oauthError
+    ? `Bearer error="${oauthError}", error_description="${safeDetail}", resource_metadata="${metadataUrl}"`
+    : `Bearer resource_metadata="${metadataUrl}"`;
   const headers: Record<string, string> = {
     ...CORS_HEADERS,
     "content-type": "application/json; charset=utf-8",
-    "www-authenticate": `Bearer resource_metadata="${metadataUrl}"`,
+    "www-authenticate": wwwAuth,
   };
   if (method === "HEAD") {
     return new Response(null, { status: 401, headers });
   }
   return new Response(
-    JSON.stringify({ error: "unauthorized", error_description: detail }),
+    JSON.stringify({ error: oauthError ?? "unauthorized", error_description: detail }),
     { status: 401, headers },
   );
 }
@@ -149,7 +154,7 @@ export async function handleMcpRequest(
       resource: `${base}/functions/v1/mcp`,
       authorization_servers: [`${base}/auth/v1`],
       bearer_methods_supported: ["header"],
-      scopes_supported: ["openid", "email", "profile"],
+      scopes_supported: ["openid", "email", "profile", "offline_access"],
     };
     if (method === "HEAD") {
       return new Response(null, {
@@ -177,6 +182,7 @@ export async function handleMcpRequest(
       allowedUserEmails: config.allowedUserEmails,
       fetchImpl: config.fetchImpl,
       nowMs: now(),
+      minRemainingSec: 30,
       jwksCache: config.jwksCache,
     });
   } catch (err) {
@@ -184,9 +190,14 @@ export async function handleMcpRequest(
       if (err.status === 403) {
         return jsonResponse({ error: err.code, error_description: err.message }, 403);
       }
-      return unauthorizedMcpResponse(config.supabaseUrl, err.message, method);
+      return unauthorizedMcpResponse(config.supabaseUrl, err.message, method, "invalid_token");
     }
-    return unauthorizedMcpResponse(config.supabaseUrl, "Token verification failed", method);
+    return unauthorizedMcpResponse(
+      config.supabaseUrl,
+      "Token verification failed",
+      method,
+      "invalid_token",
+    );
   }
 
   if (method === "GET") {
@@ -292,6 +303,14 @@ export async function handleMcpRequest(
         },
       });
     } catch (err) {
+      if (err instanceof SupabaseHttpError && err.status === 401) {
+        return unauthorizedMcpResponse(
+          config.supabaseUrl,
+          "Access token expired during tool execution",
+          method,
+          "invalid_token",
+        );
+      }
       return jsonResponse({
         jsonrpc: "2.0",
         id,

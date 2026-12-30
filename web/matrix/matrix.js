@@ -420,7 +420,8 @@ function initMatrixPage() {
   const confirmCancelBtn = document.getElementById("confirm-cancel-btn");
   const confirmProceedBtn = document.getElementById("confirm-proceed-btn");
 
-  let session = { access_token: "", user_id: "", email: "" };
+  let session = { access_token: "", refresh_token: "", user_id: "", email: "" };
+  let inflightRefresh = null;
   let state = {
     clubs: [],
     shots: [],
@@ -476,6 +477,7 @@ function initMatrixPage() {
       if (raw && typeof raw.access_token === "string" && raw.access_token) {
         session = {
           access_token: raw.access_token,
+          refresh_token: typeof raw.refresh_token === "string" ? raw.refresh_token : "",
           user_id: typeof raw.user_id === "string" ? raw.user_id : "",
           email: typeof raw.email === "string" ? raw.email : "",
         };
@@ -485,7 +487,41 @@ function initMatrixPage() {
     }
   }
 
-  async function apiFetch(pathAndQuery, options = {}) {
+  async function tryRefreshSession() {
+    if (!session.refresh_token) return false;
+    if (inflightRefresh) return await inflightRefresh;
+    inflightRefresh = (async () => {
+      try {
+        const res = await fetch(`${APP_CONFIG.SUPABASE_URL}/auth/v1/token?grant_type=refresh_token`, {
+          method: "POST",
+          headers: {
+            apikey: APP_CONFIG.SUPABASE_ANON_KEY,
+            "content-type": "application/json",
+            accept: "application/json",
+          },
+          body: JSON.stringify({ refresh_token: session.refresh_token }),
+          credentials: "omit",
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok || !data.access_token) return false;
+        session = {
+          access_token: data.access_token,
+          refresh_token: typeof data.refresh_token === "string" ? data.refresh_token : session.refresh_token,
+          user_id: data.user?.id || session.user_id,
+          email: data.user?.email || session.email,
+        };
+        saveSessionToStorage();
+        return true;
+      } catch {
+        return false;
+      } finally {
+        inflightRefresh = null;
+      }
+    })();
+    return await inflightRefresh;
+  }
+
+  async function apiFetch(pathAndQuery, options = {}, isRetry = false) {
     const headers = new Headers(options.headers || {});
     headers.set("apikey", APP_CONFIG.SUPABASE_ANON_KEY);
     headers.set("accept", "application/json");
@@ -501,6 +537,9 @@ function initMatrixPage() {
       credentials: "omit",
     });
     if (res.status === 401) {
+      if (!isRetry && (await tryRefreshSession())) {
+        return await apiFetch(pathAndQuery, options, true);
+      }
       handleSignOut("Your browser session expired. Please sign in again.");
       throw new Error("Session expired");
     }
@@ -1241,7 +1280,7 @@ function initMatrixPage() {
   }
 
   function handleSignOut(notice = "Signed out.") {
-    session = { access_token: "", user_id: "", email: "" };
+    session = { access_token: "", refresh_token: "", user_id: "", email: "" };
     state = { clubs: [], shots: [], journal: [], arcs: [], teamLinks: [] };
     saveSessionToStorage();
     if (workspaceSection) workspaceSection.hidden = true;
@@ -1301,6 +1340,7 @@ function initMatrixPage() {
       if (passwordInput) passwordInput.value = "";
       session = {
         access_token: data.access_token,
+        refresh_token: typeof data.refresh_token === "string" ? data.refresh_token : "",
         user_id: data.user?.id || "",
         email: data.user?.email || emailVal,
       };

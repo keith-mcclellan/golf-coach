@@ -211,6 +211,7 @@ test("GET /mcp/oauth-protected-resource and legacy /.well-known path (with/witho
     assert.equal(body.resource, `${SUPABASE_URL}/functions/v1/mcp`);
     assert.deepEqual(body.authorization_servers, [`${SUPABASE_URL}/auth/v1`]);
     assert.deepEqual(body.bearer_methods_supported, ["header"]);
+    assert.deepEqual(body.scopes_supported, ["openid", "email", "profile", "offline_access"]);
   }
 });
 
@@ -1817,7 +1818,53 @@ test("JWT verifier rejects expired, tampered, and alg:none JWTs with 401 RFC 972
   assert.equal(expiredRes.status, 401);
   assert.equal(
     expiredRes.headers.get("www-authenticate"),
-    `Bearer resource_metadata="${RESOURCE_METADATA_URL}"`,
+    `Bearer error="invalid_token", error_description="JWT has expired", resource_metadata="${RESOURCE_METADATA_URL}"`,
+  );
+
+  // Nearly-expired JWT (< 30s remaining) triggers proactive 401 invalid_token before executing tool mutations
+  const soonExpiringToken = await signJwt({ exp: Math.floor(Date.now() / 1000) + 15 });
+  const soonRes = await handleMcpRequest(
+    new Request(`${SUPABASE_URL}/functions/v1/mcp`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${soonExpiringToken}`, "content-type": "application/json" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 11, method: "tools/call", params: { name: "get_coaching_context", arguments: {} } }),
+    }),
+    config,
+  );
+  assert.equal(soonRes.status, 401);
+  assert.match(
+    soonRes.headers.get("www-authenticate") ?? "",
+    /^Bearer error="invalid_token", error_description="[^"]+", resource_metadata="https:\/\/agqjpytysbszxbidloen\.supabase\.co\/functions\/v1\/mcp\/oauth-protected-resource"$/,
+  );
+
+  // Mid-call PostgREST 401 MUST propagate as HTTP 401 invalid_token (never swallowed into HTTP 200 isError:true)
+  const validMidCallToken = await signJwt({});
+  const { fetchImpl: mid401Fetch } = createMockFetch(jwks, (url) => {
+    if (url.includes("/rest/v1/")) {
+      return new Response(JSON.stringify({ message: "JWT expired" }), {
+        status: 401,
+        headers: { "content-type": "application/json" },
+      });
+    }
+    return undefined;
+  });
+  const mid401Res = await handleMcpRequest(
+    new Request(`${SUPABASE_URL}/functions/v1/mcp`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${validMidCallToken}`, "content-type": "application/json" },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 12,
+        method: "tools/call",
+        params: { name: "get_coaching_context", arguments: {} },
+      }),
+    }),
+    { ...config, fetchImpl: mid401Fetch },
+  );
+  assert.equal(mid401Res.status, 401);
+  assert.match(
+    mid401Res.headers.get("www-authenticate") ?? "",
+    /^Bearer error="invalid_token", error_description="Access token expired during tool execution", resource_metadata="/,
   );
 
   const goodToken = await signJwt({});

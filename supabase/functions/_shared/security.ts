@@ -43,6 +43,7 @@ export interface VerifyJwtOptions {
   allowedUserEmails?: string[];
   fetchImpl?: typeof fetch;
   nowMs?: number;
+  minRemainingSec?: number;
   jwksCache?: Map<string, JwksCacheEntry>;
 }
 
@@ -262,6 +263,10 @@ export async function verifySupabaseJwt(
 
   if (typeof payload.exp !== "number" || payload.exp <= nowSec) {
     throw new AuthError(401, "token_expired", "JWT has expired");
+  }
+  const minRemainingSec = options.minRemainingSec ?? 0;
+  if (minRemainingSec > 0 && payload.exp - nowSec < minRemainingSec) {
+    throw new AuthError(401, "token_expired", "JWT expires too soon");
   }
   if (typeof payload.nbf === "number" && payload.nbf > nowSec + 5) {
     throw new AuthError(401, "token_not_active", "JWT is not yet valid");

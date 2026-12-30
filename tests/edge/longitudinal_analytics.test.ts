@@ -860,3 +860,37 @@ test("computeCourseAuditAnalytics computes full hole-by-hole scorecard analytics
   assert.equal(phLab.rounds_played, 2);
   assert.equal(phLab.worst_holes[0].avg_to_par, 2);
 });
+
+test("UserSupabaseClient.selectAll paginates transparently past PostgREST 1000-row ceiling", async () => {
+  const { UserSupabaseClient } = await import("../../supabase/functions/_shared/supabase_client.ts");
+  const requestedOffsets: string[] = [];
+  const fetchImpl: typeof fetch = async (input) => {
+    const url = new URL(typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url);
+    const offset = Number(url.searchParams.get("offset") ?? "0");
+    requestedOffsets.push(String(offset));
+    if (offset === 0) {
+      return new Response(
+        JSON.stringify(Array.from({ length: 1000 }, (_, i) => ({ id: `r-${i}` }))),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    }
+    if (offset === 1000) {
+      return new Response(
+        JSON.stringify(Array.from({ length: 488 }, (_, i) => ({ id: `r-${1000 + i}` }))),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    }
+    return new Response(JSON.stringify([]), { status: 200, headers: { "content-type": "application/json" } });
+  };
+
+  const client = new UserSupabaseClient({
+    supabaseUrl: SUPABASE_URL,
+    supabaseAnonKey: SUPABASE_ANON_KEY,
+    userJwt: "tok",
+    userId: "11111111-1111-4111-8111-111111111111",
+    fetchImpl,
+  });
+  const rows = await client.selectAll("round_shots", { select: "*", order: "created_at.desc" }, 5000);
+  assert.equal(rows.length, 1488);
+  assert.deepEqual(requestedOffsets, ["0", "1000"]);
+});

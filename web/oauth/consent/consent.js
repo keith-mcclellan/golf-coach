@@ -234,7 +234,7 @@ function initConsentPage() {
     if (!scopeListEl) return;
     const items = Array.isArray(scopes) && scopes.length > 0
       ? scopes
-      : ["openid", "email", "profile"];
+      : ["openid", "email", "profile", "offline_access"];
     const nodes = items.map((scope) => {
       const li = document.createElement("li");
       li.textContent = String(scope);

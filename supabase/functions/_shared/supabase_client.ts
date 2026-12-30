@@ -72,6 +72,32 @@ export class UserSupabaseClient {
     return Array.isArray(data) ? (data as T[]) : [];
   }
 
+  async selectAll<T = Record<string, unknown>>(
+    table: string,
+    query: Record<string, string> = {},
+    maxRows = 5000,
+    pageSize = 1000,
+  ): Promise<T[]> {
+    const safeCap = Math.max(1, Math.min(Math.floor(maxRows), 10_000));
+    const safePage = Math.max(1, Math.min(Math.floor(pageSize), 1000));
+    const all: T[] = [];
+    let offset = 0;
+
+    while (all.length < safeCap) {
+      const remaining = safeCap - all.length;
+      const take = Math.min(safePage, remaining);
+      const batch = await this.select<T>(table, {
+        ...query,
+        limit: String(take),
+        offset: String(offset),
+      });
+      all.push(...batch);
+      if (batch.length < take) break;
+      offset += batch.length;
+    }
+    return all;
+  }
+
   async insert<T = Record<string, unknown>>(
     table: string,
     rows: Record<string, unknown> | Array<Record<string, unknown>>,

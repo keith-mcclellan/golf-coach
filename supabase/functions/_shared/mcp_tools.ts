@@ -514,7 +514,7 @@ async function runQueryGolfAnalytics(
     }
 
     const [shots, clubsAndShots, sessionRows, historicalShots] = await Promise.all([
-      ctx.db.select("shots", query),
+      ctx.db.selectAll("shots", query, 3000),
       ctx.db.select("clubs_and_shots", { select: "*", limit: "100" }),
       validatedSessionId
         ? ctx.db.select("sessions", { select: "*", id: `eq.${validatedSessionId}`, limit: "1" })
@@ -592,7 +592,7 @@ async function runQueryGolfAnalytics(
     }
 
     const [shots, clubSpecs, warmupShots] = await Promise.all([
-      ctx.db.select("shots", query),
+      ctx.db.selectAll("shots", query, 3000),
       ctx.db.select("clubs_and_shots", {
         select: "*",
         limit: "100",
@@ -627,7 +627,7 @@ async function runQueryGolfAnalytics(
     if (clubFilter) query.club_name = `eq.${clubFilter}`;
 
     const [shots, activeArcs, equipmentChanges] = await Promise.all([
-      ctx.db.select("shots", query),
+      ctx.db.selectAll("shots", query, 3000),
       ctx.db.select("coaching_arcs", {
         select: "*",
         status: "eq.active",
@@ -651,12 +651,11 @@ async function runQueryGolfAnalytics(
   if (view === "course_audit") {
     const [rounds, roundShots, practiceShots, profiles] = await Promise.all([
       ctx.db.select("virtual_rounds", { select: "*", order: "played_at.desc", limit: "50" }),
-      ctx.db.select("round_shots", { select: "*", order: "created_at.desc", limit: "2500" }),
-      ctx.db.select("shots", {
+      ctx.db.selectAll("round_shots", { select: "*", order: "created_at.desc" }, 5000),
+      ctx.db.selectAll("shots", {
         select: "club_name,carry_yds,carry_side_yds,exclude_reason,reduced_accuracy",
-        order: "created_at.desc",
-        limit: "1500",
-      }),
+        order: "shot_time.desc,created_at.desc",
+      }, 3000),
       ctx.db.select("golfer_profiles", { select: "enabled_modules_json", limit: "1" }),
     ]);
 
