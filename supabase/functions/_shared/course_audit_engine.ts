@@ -136,7 +136,9 @@ function normalizeLieCategory(
   lie: string | null | undefined,
 ): "holed" | "green" | "tee" | "fairway" | "rough" | "sand" | "recovery" {
   const clean = String(lie ?? "fairway").trim().toLowerCase().replace(/[\s-]+/g, "_");
-  if (clean === "holed" || clean === "hole" || clean === "in_hole") return "holed";
+  if (clean === "holed" || clean === "hole" || clean === "in_hole" || clean === "holecup" || clean === "hole_cup") {
+    return "holed";
+  }
   if (clean === "green" || clean === "putting_green" || clean === "fringe") return "green";
   if (clean === "tee" || clean === "tee_box") return "tee";
   if (clean.includes("sand") || clean.includes("bunker")) return "sand";
@@ -147,7 +149,11 @@ function normalizeLieCategory(
     clean.includes("water") ||
     clean.includes("penalty") ||
     clean === "ob" ||
-    clean === "pine_straw"
+    clean.includes("pine_straw") ||
+    clean.includes("pinestraw") ||
+    clean.includes("scrub") ||
+    clean.includes("rock") ||
+    clean.includes("earth")
   ) {
     return "recovery";
   }

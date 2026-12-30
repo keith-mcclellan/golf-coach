@@ -276,6 +276,11 @@ query CourseRoundsFull($skip: Int, $take: Int, $completed: Boolean) {
         gimmeWasGiven
         hcpStrokes
         mulligans
+        pinPosition {
+          x
+          y
+          z
+        }
         shots {
           shotNumber
           club
@@ -286,6 +291,16 @@ query CourseRoundsFull($skip: Int, $take: Int, $completed: Boolean) {
           shotsToAdd
           launchTime
           finalTime
+          launchPosition {
+            x
+            y
+            z
+          }
+          finalPosition {
+            x
+            y
+            z
+          }
           measurement {
             clubSpeed
             attackAngle
@@ -817,6 +832,17 @@ def convert_stat_to_imperial(stat: dict[str, Any] | None) -> dict[str, Any]:
     return out
 
 
+def _horiz_dist_m(pos_a: dict[str, Any] | None, pos_b: dict[str, Any] | None) -> float | None:
+    """Horizontal (x, z) Euclidean distance in meters in TrackMan Unity coordinates (y is elevation)."""
+    if not isinstance(pos_a, dict) or not isinstance(pos_b, dict):
+        return None
+    ax, az = clean_num(pos_a.get("x")), clean_num(pos_a.get("z"))
+    bx, bz = clean_num(pos_b.get("x")), clean_num(pos_b.get("z"))
+    if ax is None or az is None or bx is None or bz is None:
+        return None
+    return math.hypot(ax - bx, az - bz)
+
+
 def normalize_scorecard(sc: dict[str, Any], include_location: bool = False) -> dict[str, Any]:
     td = clean_num(sc.get("totalDistance"), True)
     out = {
@@ -869,18 +895,54 @@ def normalize_scorecard(sc: dict[str, Any], include_location: bool = False) -> d
             "mulligans": h.get("mulligans"),
             "shots": [],
         }
-        for sh in h.get("shots") or []:
+        pin_pos = h.get("pinPosition")
+        for idx, sh in enumerate(h.get("shots") or []):
             tot_m = clean_num(sh.get("total"), True)
+            shot_num = sh.get("shotNumber")
+            shot_result = sh.get("shotResult")
+            raw_add = sh.get("shotsToAdd") or 0
+            if shot_result == "AutoPutt":
+                penalty_strokes = 0
+                auto_putts = raw_add
+            elif shot_result == "Pickup":
+                penalty_strokes = 0
+                auto_putts = None
+            else:
+                penalty_strokes = raw_add if isinstance(raw_add, int) and raw_add > 0 else 0
+                auto_putts = None
+
+            launch_lie = sh.get("launchLie")
+            if (shot_num == 1 or idx == 0) and launch_lie in (None, "Fairway", "None"):
+                launch_lie = "Tee"
+
+            metrics = convert_measurement_to_imperial(sh.get("measurement"))
+            start_m = _horiz_dist_m(sh.get("launchPosition"), pin_pos)
+            end_m = _horiz_dist_m(sh.get("finalPosition"), pin_pos)
+            start_dist_yds = r1(start_m * M_TO_YD, 1) if start_m is not None else metrics.get("target_distance_yds")
+            end_dist_yds = r1(end_m * M_TO_YD, 1) if end_m is not None else metrics.get("distance_from_pin_yds")
+            end_dist_ft = r1(end_m * M_TO_FT, 1) if end_m is not None else metrics.get("distance_from_pin_ft")
+            if end_dist_yds is not None and "distance_from_pin_yds" not in metrics:
+                metrics["distance_from_pin_yds"] = end_dist_yds
+            if end_dist_ft is not None and "distance_from_pin_ft" not in metrics:
+                metrics["distance_from_pin_ft"] = end_dist_ft
+            if start_dist_yds is not None and "target_distance_yds" not in metrics:
+                metrics["target_distance_yds"] = start_dist_yds
+
             h_out["shots"].append(
                 {
-                    "shot_number": sh.get("shotNumber"),
+                    "shot_number": shot_num,
                     "club": sh.get("club"),
-                    "launch_lie": sh.get("launchLie"),
+                    "launch_lie": launch_lie,
                     "final_lie": sh.get("finalLie"),
-                    "shot_result": sh.get("shotResult"),
-                    "penalty_strokes": sh.get("shotsToAdd") or 0,
+                    "shot_result": shot_result,
+                    "penalty_strokes": penalty_strokes,
+                    "auto_putts": auto_putts,
+                    "gimme_given": (shot_result == "AutoPutt" and auto_putts == 1) or bool(h.get("gimmeWasGiven") and idx == len(h.get("shots") or []) - 1),
+                    "start_dist_yds": start_dist_yds,
+                    "end_dist_yds": end_dist_yds,
+                    "end_dist_ft": end_dist_ft,
                     "total_yds": r1(tot_m * M_TO_YD, 1) if tot_m is not None else None,
-                    "metrics": convert_measurement_to_imperial(sh.get("measurement")),
+                    "metrics": metrics,
                 }
             )
         out["holes"].append(h_out)
@@ -1371,7 +1433,9 @@ def build_batch_import_round_payloads(
                         shot_no = idx + 1
 
                     metrics = sh.get("metrics") if isinstance(sh.get("metrics"), dict) else {}
-                    start_dist = _clean_non_negative_num(metrics.get("target_distance_yds"))
+                    start_dist = _clean_non_negative_num(sh.get("start_dist_yds"))
+                    if start_dist is None:
+                        start_dist = _clean_non_negative_num(metrics.get("target_distance_yds"))
                     if start_dist is None:
                         if idx == 0:
                             start_dist = hole_dist
@@ -1379,9 +1443,13 @@ def build_batch_import_round_payloads(
                             prev = hole_shots[idx - 1]
                             if isinstance(prev, dict) and (prev.get("penalty_strokes") or 0) == 0:
                                 prev_m = prev.get("metrics") if isinstance(prev.get("metrics"), dict) else {}
-                                start_dist = _clean_non_negative_num(prev_m.get("distance_from_pin_yds"))
+                                start_dist = _clean_non_negative_num(
+                                    prev.get("end_dist_yds") if prev.get("end_dist_yds") is not None else prev_m.get("distance_from_pin_yds")
+                                )
 
-                    end_dist = _clean_non_negative_num(metrics.get("distance_from_pin_yds"))
+                    end_dist = _clean_non_negative_num(sh.get("end_dist_yds"))
+                    if end_dist is None:
+                        end_dist = _clean_non_negative_num(metrics.get("distance_from_pin_yds"))
                     pen = sh.get("penalty_strokes")
                     penalty_strokes = pen if isinstance(pen, int) and not isinstance(pen, bool) and pen >= 0 else 0
                     is_last_shot = idx == len(hole_shots) - 1

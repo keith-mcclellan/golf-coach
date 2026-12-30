@@ -986,6 +986,83 @@ class TestTrackManExporterAndBatchPush(unittest.TestCase):
         self.assertTrue(cmd[1].endswith("trackman_auth.mjs"))
         self.assertEqual(cmd[2], "ensure")
 
+    def test_normalize_scorecard_computes_xz_pin_distances_and_separates_autoputt_from_penalties(self) -> None:
+        mod = self._mod()
+        sc = {
+            "id": "sc-pos-001",
+            "startedAt": "2026-12-29T20:20:00Z",
+            "course": {"displayName": "Pinehurst Example No 2"},
+            "teeName": "Tufts",
+            "par": 72,
+            "totalDistance": 5767.1,
+            "grossScore": 84,
+            "holes": [
+                {
+                    "holeNumber": 1,
+                    "par": 4,
+                    "strokeIndex": 11,
+                    "distance": 343.8,
+                    "grossScore": 5,
+                    "putts": 2,
+                    "gimmeWasGiven": False,
+                    "pinPosition": {"x": 100.0, "y": 30.0, "z": 400.0},
+                    "shots": [
+                        {
+                            "shotNumber": 1,
+                            "club": "Driver",
+                            "launchLie": "Fairway",
+                            "finalLie": "Fairway",
+                            "shotResult": "NormalShot",
+                            "shotsToAdd": 0,
+                            "total": 200.0,
+                            "launchPosition": {"x": 100.0, "y": 28.0, "z": 50.0},
+                            "finalPosition": {"x": 100.0, "y": 29.0, "z": 250.0},
+                            "measurement": {"carry": 185.0},
+                        },
+                        {
+                            "shotNumber": 2,
+                            "club": "7Iron",
+                            "launchLie": "Fairway",
+                            "finalLie": "Green",
+                            "shotResult": "AutoPutt",
+                            "shotsToAdd": 2,
+                            "total": 146.0,
+                            "launchPosition": {"x": 100.0, "y": 29.0, "z": 250.0},
+                            "finalPosition": {"x": 103.0, "y": 30.0, "z": 396.0},
+                            "measurement": {"carry": 140.0},
+                        },
+                        {
+                            "shotNumber": 3,
+                            "club": "Driver",
+                            "launchLie": "Fairway",
+                            "finalLie": "Water",
+                            "shotResult": "Rehit",
+                            "shotsToAdd": 1,
+                            "total": 150.0,
+                            "launchPosition": {"x": 100.0, "y": 29.0, "z": 250.0},
+                            "finalPosition": {"x": 150.0, "y": 29.0, "z": 300.0},
+                            "measurement": {"carry": 140.0},
+                        },
+                    ],
+                }
+            ],
+        }
+        norm = mod.normalize_scorecard(sc)
+        self.assertEqual(norm["started_at"], "2026-12-29T20:20:00Z")
+        s1, s2, s3 = norm["holes"][0]["shots"]
+        # Shot 1: launchLie normalized from Fairway -> Tee; 350m = 382.8y -> 150m = 164.0y
+        self.assertEqual(s1["launch_lie"], "Tee")
+        self.assertAlmostEqual(s1["start_dist_yds"], round(350.0 * mod.M_TO_YD, 1), places=1)
+        self.assertAlmostEqual(s1["end_dist_yds"], round(150.0 * mod.M_TO_YD, 1), places=1)
+        self.assertEqual(s1["penalty_strokes"], 0)
+        # Shot 2: AutoPutt shotsToAdd=2 MUST NOT count as penalty_strokes; end distance = 5.0m = 16.4ft
+        self.assertEqual(s2["penalty_strokes"], 0)
+        self.assertEqual(s2["auto_putts"], 2)
+        self.assertEqual(s2["gimme_given"], False)
+        self.assertAlmostEqual(s2["end_dist_ft"], round(5.0 * mod.M_TO_FT, 1), places=1)
+        # Shot 3: Rehit shotsToAdd=1 MUST count as penalty_strokes=1
+        self.assertEqual(s3["penalty_strokes"], 1)
+
     def test_build_batch_import_practice_payloads_schema_and_limits(self) -> None:
         mod = self._mod()
         export_data = {
