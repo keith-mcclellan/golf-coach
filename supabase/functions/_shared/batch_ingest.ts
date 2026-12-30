@@ -85,6 +85,46 @@ function sanitizePuttingSettingsJson(raw: unknown): Record<string, number | stri
   return cleaned;
 }
 
+function sanitizeHolesJson(raw: unknown): Array<Record<string, unknown>> {
+  if (!Array.isArray(raw)) return [];
+  const holes: Array<Record<string, unknown>> = [];
+  for (const item of raw.slice(0, 18)) {
+    if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+    const h = item as Record<string, unknown>;
+    const holeNo = Number(h.hole_no ?? h.hole ?? h.holeNumber);
+    const par = Number(h.par);
+    const gross = Number(h.gross_score ?? h.score ?? h.grossScore);
+    if (
+      !Number.isInteger(holeNo) ||
+      holeNo < 1 ||
+      holeNo > 18 ||
+      !Number.isInteger(par) ||
+      par < 3 ||
+      par > 6 ||
+      !Number.isInteger(gross) ||
+      gross < 1 ||
+      gross > 25
+    ) {
+      continue;
+    }
+    const entry: Record<string, unknown> = {
+      hole_no: holeNo,
+      par,
+      gross_score: gross,
+    };
+    const si = Number(h.stroke_index ?? h.si ?? h.strokeIndex);
+    if (Number.isInteger(si) && si >= 1 && si <= 18) entry.stroke_index = si;
+    const yds = Number(h.yardage_yds ?? h.yds ?? h.distance_yds);
+    if (Number.isFinite(yds) && yds > 0) entry.yardage_yds = Math.round(yds);
+    const putts = Number(h.putts);
+    if (Number.isInteger(putts) && putts >= 0 && putts <= 10) entry.putts = putts;
+    if (h.gimme_given === true) entry.gimme_given = true;
+    holes.push(entry);
+  }
+  holes.sort((a, b) => Number(a.hole_no) - Number(b.hole_no));
+  return holes;
+}
+
 export function parseValidTimestampOrFallback(raw: unknown, fallbackIso: string): string {
   if (typeof raw === "string" && raw.trim() !== "") {
     const ms = Date.parse(raw.trim());
@@ -425,6 +465,18 @@ export async function ingestTrackManRoundsBatch(
     const grossScore = typeof round.gross_score === "number" && Number.isInteger(round.gross_score)
       ? round.gross_score
       : null;
+    const parVal = typeof round.par === "number" && Number.isInteger(round.par) && round.par >= 9 && round.par <= 100
+      ? round.par
+      : null;
+    const totalDistVal =
+      typeof round.total_distance_yds === "number" &&
+        Number.isFinite(round.total_distance_yds) &&
+        round.total_distance_yds > 0
+        ? Math.round(round.total_distance_yds)
+        : null;
+    const roundFormat = sanitizeExternalText(String(round.round_format ?? "individual"), 32).toLowerCase() ||
+      "individual";
+    const incomingHoles = sanitizeHolesJson(round.holes ?? round.holes_json);
     const playedAtIso = parseValidTimestampOrFallback(round.played_at, nowIso);
     const teeName = sanitizeExternalText(String(round.tee_name ?? ""), 48);
     const puttingSettings = sanitizePuttingSettingsJson(round.putting_settings_json);
@@ -437,13 +489,19 @@ export async function ingestTrackManRoundsBatch(
         continue;
       }
       const existingRounds = await db.select("virtual_rounds", {
-        select: "id,external_round_id",
+        select: "id,external_round_id,holes_json",
         external_round_id: `eq.${externalRoundId}`,
         limit: "1",
       });
       seenExternalRoundIds.add(externalRoundId);
       if (existingRounds.length > 0) {
-        const existingId = String(existingRounds[0]?.id ?? "");
+        const existingRow = existingRounds[0];
+        const existingId = String(existingRow?.id ?? "");
+        const existingHasHoles = Array.isArray(existingRow?.holes_json) && existingRow.holes_json.length > 0;
+        let canUpgrade = false;
+        if (existingId && incomingHoles.length > 0 && !existingHasHoles) {
+          canUpgrade = true;
+        }
         if (existingId && incomingShots.length > 0) {
           const existingShots = await db.select("round_shots", {
             select: "id",
@@ -451,11 +509,11 @@ export async function ingestTrackManRoundsBatch(
             limit: "1",
           });
           if (existingShots.length === 0) {
-            upgradeRoundId = existingId;
-          } else {
-            skippedDuplicates += 1;
-            continue;
+            canUpgrade = true;
           }
+        }
+        if (canUpgrade && existingId) {
+          upgradeRoundId = existingId;
         } else {
           skippedDuplicates += 1;
           continue;
@@ -463,12 +521,11 @@ export async function ingestTrackManRoundsBatch(
       }
     }
 
-    // If not matched by external_round_id and incoming round has shot telemetry, check whether a
-    // 0-shot scorecard row exists for the same course + gross_score within ±24 hours so we enrich
-    // it in place rather than creating a duplicate virtual_rounds row.
-    if (!upgradeRoundId && incomingShots.length > 0 && grossScore !== null) {
+    // If not matched by external_round_id and incoming round carries shots or hole-by-hole scores,
+    // enrich an existing 0-shot / 0-hole row for the same course + gross_score within ±24 hours.
+    if (!upgradeRoundId && (incomingShots.length > 0 || incomingHoles.length > 0) && grossScore !== null) {
       const candidates = await db.select("virtual_rounds", {
-        select: "id,external_round_id,played_at",
+        select: "id,external_round_id,played_at,holes_json",
         course_name: `eq.${courseName}`,
         gross_score: `eq.${grossScore}`,
         limit: "5",
@@ -485,12 +542,18 @@ export async function ingestTrackManRoundsBatch(
         ) {
           continue;
         }
-        const candShots = await db.select("round_shots", {
-          select: "id",
-          round_id: `eq.${candId}`,
-          limit: "1",
-        });
-        if (candShots.length === 0) {
+        const candHasHoles = Array.isArray(cand.holes_json) && cand.holes_json.length > 0;
+        if (incomingShots.length > 0) {
+          const candShots = await db.select("round_shots", {
+            select: "id",
+            round_id: `eq.${candId}`,
+            limit: "1",
+          });
+          if (candShots.length === 0) {
+            upgradeRoundId = candId;
+            break;
+          }
+        } else if (incomingHoles.length > 0 && !candHasHoles) {
           upgradeRoundId = candId;
           break;
         }
@@ -504,8 +567,12 @@ export async function ingestTrackManRoundsBatch(
         env_context: envContext,
         gross_score: grossScore,
         played_at: playedAtIso,
+        round_format: roundFormat,
       };
       if (externalRoundId) patch.external_round_id = externalRoundId;
+      if (parVal !== null) patch.par = parVal;
+      if (totalDistVal !== null) patch.total_distance_yds = totalDistVal;
+      if (incomingHoles.length > 0) patch.holes_json = incomingHoles;
       if (Object.keys(puttingSettings).length > 0) {
         patch.putting_settings_json = puttingSettings;
       }
@@ -522,6 +589,10 @@ export async function ingestTrackManRoundsBatch(
         gross_score: grossScore,
         played_at: playedAtIso,
       };
+      if (parVal !== null) roundRow.par = parVal;
+      if (totalDistVal !== null) roundRow.total_distance_yds = totalDistVal;
+      if (roundFormat !== "individual") roundRow.round_format = roundFormat;
+      if (incomingHoles.length > 0) roundRow.holes_json = incomingHoles;
       if (Object.keys(puttingSettings).length > 0) {
         roundRow.putting_settings_json = puttingSettings;
       }

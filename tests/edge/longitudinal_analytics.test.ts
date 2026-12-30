@@ -754,3 +754,109 @@ test("P1-2 regression: backfilled shots use shot_time ?? created_at for bag_gapp
   assert.equal(q.get("order"), "shot_time.asc,created_at.asc");
   assert.equal(q.get("created_at"), null);
 });
+
+test("computeCourseAuditAnalytics computes full hole-by-hole scorecard analytics (bell curve, front/back 9, 6x3 chunks, par/yardage buckets, emotional carry-over, same-day sequencing, course labs, blowup holes) with zero round_shots", async () => {
+  const { computeCourseAuditAnalytics } = await import(
+    "../../supabase/functions/_shared/course_audit_engine.ts"
+  );
+
+  // Two same-day 18-hole rounds on Pinehurst No.2 (84 fresh vs 98 fatigued) + 1 Par-3 course round
+  const templateHoles = [
+    [1, 4, 11, 376], [2, 4, 3, 411], [3, 4, 9, 330], [4, 4, 1, 434], [5, 5, 15, 462], [6, 3, 5, 178],
+    [7, 4, 7, 385], [8, 5, 17, 440], [9, 3, 13, 148], [10, 5, 18, 455], [11, 4, 8, 375], [12, 4, 10, 360],
+    [13, 4, 6, 358], [14, 4, 2, 419], [15, 3, 12, 170], [16, 5, 16, 478], [17, 3, 14, 162], [18, 4, 4, 366],
+  ];
+  const r1Scores = [5, 5, 7, 4, 5, 4, 4, 4, 4, 5, 4, 4, 5, 5, 4, 5, 3, 7]; // 42 + 42 = 84
+  const r2Scores = [5, 5, 5, 6, 5, 3, 7, 9, 6, 5, 5, 6, 6, 5, 5, 6, 4, 5]; // 51 + 47 = 98
+
+  const buildHoles = (scores: number[]) =>
+    templateHoles.map(([hole_no, par, stroke_index, yardage_yds], idx) => ({
+      hole_no,
+      par,
+      stroke_index,
+      yardage_yds,
+      gross_score: scores[idx],
+    }));
+
+  const rounds = [
+    {
+      id: "vr-ph-1",
+      course_name: "Pinehurst No.2",
+      tee_name: "Tufts",
+      par: 72,
+      total_distance_yds: 6307,
+      round_format: "individual",
+      gross_score: 84,
+      played_at: "2026-12-29T20:20:00Z",
+      holes_json: buildHoles(r1Scores),
+    },
+    {
+      id: "vr-ph-2",
+      course_name: "Pinehurst No.2",
+      tee_name: "Tufts",
+      par: 72,
+      total_distance_yds: 6307,
+      round_format: "individual",
+      gross_score: 98,
+      played_at: "2026-12-29T21:05:00Z",
+      holes_json: buildHoles(r2Scores),
+    },
+    {
+      id: "vr-par3",
+      course_name: "Par3 Gualta",
+      par: 54,
+      total_distance_yds: 1870,
+      round_format: "individual",
+      gross_score: 57,
+      played_at: "2026-12-28T19:00:00Z",
+      holes_json: Array.from({ length: 18 }, (_, i) => ({
+        hole_no: i + 1,
+        par: 3,
+        yardage_yds: 105,
+        gross_score: i < 3 ? 4 : 3,
+      })),
+    },
+  ];
+
+  const audit = computeCourseAuditAnalytics(rounds, [], []);
+  const sc = audit.scorecard_analytics;
+  assert.ok(sc, "scorecard_analytics must be computed whenever virtual_rounds carry holes_json");
+  assert.equal(sc.full_rounds_count, 2);
+  assert.equal(sc.par3_rounds_count, 1);
+  assert.equal(sc.total_full_course_holes, 36);
+
+  // Bell curve & Front/Back 9 (R1=84 [42/42], R2=98 [51/47] -> mean 91, front 46.5, back 44.5)
+  assert.equal(sc.gross_bell_curve.mean, 91);
+  assert.equal(sc.gross_bell_curve.min, 84);
+  assert.equal(sc.gross_bell_curve.max, 98);
+  assert.equal(sc.front_9_avg, 46.5);
+  assert.equal(sc.back_9_avg, 44.5);
+  assert.equal(sc.back_9_fade_strokes, -2);
+
+  // Blow-ups: R1 #3 (+3), R1 #18 (+3), R2 #7 (+3), R2 #8 (+4), R2 #9 (+3) -> 5 triple+ holes!
+  assert.equal(sc.triple_plus_count, 5);
+  assert.equal(sc.blowup_holes.length, 5);
+  assert.equal(sc.blowup_holes[0].hole_no, 8);
+  assert.equal(sc.blowup_holes[0].to_par, 4);
+
+  // 6 x 3-Hole Chunks: Chunk 3 (Holes 7-9) has R1 (0,-1,+1=0) + R2 (+3,+4,+3=+10) = +10 over 6 holes -> +1.67/hole
+  const chunk3 = sc.three_hole_chunks.find((c: { chunk: number }) => c.chunk === 3);
+  assert.ok(chunk3);
+  assert.equal(chunk3.avg_to_par_per_hole, 1.67);
+
+  // Emotional carry-over: after Triple+ (R1 #3 -> #4=0, R2 #7 -> #8=+4, R2 #8 -> #9=+3, R2 #9 -> #10=0) -> avg +1.75!
+  assert.equal(sc.emotional_carry_over.after_triple_plus.n, 4);
+  assert.equal(sc.emotional_carry_over.after_triple_plus.next_hole_avg_to_par, 1.75);
+
+  // Same-day sequencing: R1 (+12) vs R2 (+26) -> delta +14 strokes
+  assert.equal(sc.same_day_sequencing.multi_round_days, 1);
+  assert.equal(sc.same_day_sequencing.round_1_avg_to_par, 12);
+  assert.equal(sc.same_day_sequencing.round_2_avg_to_par, 26);
+  assert.equal(sc.same_day_sequencing.round_2_vs_1_delta, 14);
+
+  // Course lab for Pinehurst No.2 (2 rounds): Hole #18 (+3, +1 -> +2.0) and Hole #3 (+3, +1 -> +2.0) rank among worst
+  const phLab = sc.course_labs.find((l: { course_name: string }) => l.course_name === "Pinehurst No.2");
+  assert.ok(phLab);
+  assert.equal(phLab.rounds_played, 2);
+  assert.equal(phLab.worst_holes[0].avg_to_par, 2);
+});

@@ -650,7 +650,7 @@ async function runQueryGolfAnalytics(
 
   if (view === "course_audit") {
     const [rounds, roundShots, practiceShots, profiles] = await Promise.all([
-      ctx.db.select("virtual_rounds", { select: "*", order: "played_at.desc", limit: "20" }),
+      ctx.db.select("virtual_rounds", { select: "*", order: "played_at.desc", limit: "50" }),
       ctx.db.select("round_shots", { select: "*", order: "created_at.desc", limit: "1000" }),
       ctx.db.select("shots", {
         select: "club_name,carry_yds,carry_side_yds,exclude_reason,reduced_accuracy",

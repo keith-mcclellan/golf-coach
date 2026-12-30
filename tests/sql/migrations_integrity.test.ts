@@ -354,3 +354,27 @@ test("forward migration 20261230000100 unlocks MCP focus_rules_json & owner team
   assert.match(rollbackSql, /team_links_update_owner_web_only/i);
   assert.match(rollbackSql, /team_links_delete_web_only/i);
 });
+
+test("forward migration 20261230000200 adds holes_json, par, total_distance_yds, and round_format to virtual_rounds with paired rollback", () => {
+  const forwardPath = path.join(
+    REPO_ROOT,
+    "supabase/migrations/20261230000200_virtual_rounds_holes_scorecard.sql",
+  );
+  const forwardRollbackPath = path.join(
+    REPO_ROOT,
+    "supabase/rollbacks/20261230000200_virtual_rounds_holes_scorecard_rollback.sql",
+  );
+  const sql = readSql(forwardPath);
+  const rollbackSql = readSql(forwardRollbackPath);
+
+  assert.match(sql, /ALTER\s+TABLE\s+public\.virtual_rounds/i);
+  assert.match(sql, /ADD\s+COLUMN\s+IF\s+NOT\s+EXISTS\s+holes_json\s+jsonb\s+NOT\s+NULL\s+DEFAULT\s+'\[\]'::jsonb/i);
+  assert.match(sql, /ADD\s+COLUMN\s+IF\s+NOT\s+EXISTS\s+par\s+integer/i);
+  assert.match(sql, /ADD\s+COLUMN\s+IF\s+NOT\s+EXISTS\s+total_distance_yds\s+integer/i);
+  assert.match(sql, /ADD\s+COLUMN\s+IF\s+NOT\s+EXISTS\s+round_format\s+text\s+NOT\s+NULL\s+DEFAULT\s+'individual'/i);
+
+  assert.match(rollbackSql, /DROP\s+COLUMN\s+IF\s+EXISTS\s+holes_json/i);
+  assert.match(rollbackSql, /DROP\s+COLUMN\s+IF\s+EXISTS\s+par/i);
+  assert.match(rollbackSql, /DROP\s+COLUMN\s+IF\s+EXISTS\s+total_distance_yds/i);
+  assert.match(rollbackSql, /DROP\s+COLUMN\s+IF\s+EXISTS\s+round_format/i);
+});

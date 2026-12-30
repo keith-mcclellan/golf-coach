@@ -208,6 +208,527 @@ function classifyYardageBand(distYds: number): YardageBandName {
   return "230+y";
 }
 
+const PAR_YARDAGE_BUCKET_NAMES = [
+  "Par3 <150",
+  "Par3 150-174",
+  "Par3 175-199",
+  "Par3 200+",
+  "Par4 <350",
+  "Par4 350-399",
+  "Par4 400-434",
+  "Par4 435+",
+  "Par5 <490",
+  "Par5 490-539",
+  "Par5 540+",
+] as const;
+
+type ParYardageBucketName = (typeof PAR_YARDAGE_BUCKET_NAMES)[number];
+
+const CHUNK_LABELS: Record<number, string> = {
+  1: "Holes 1-3 (Start)",
+  2: "Holes 4-6",
+  3: "Holes 7-9 (Pre-Turn)",
+  4: "Holes 10-12 (Post-Turn)",
+  5: "Holes 13-15",
+  6: "Holes 16-18 (Closing)",
+};
+
+interface ParsedHole {
+  hole_no: number;
+  par: number;
+  gross_score: number;
+  stroke_index: number | null;
+  yardage_yds: number | null;
+}
+
+interface ParsedScorecardRound {
+  id: string;
+  course_name: string;
+  tee_name: string;
+  played_at: string;
+  date: string;
+  round_format: string;
+  par: number;
+  gross_score: number;
+  holes: ParsedHole[];
+  all_par3: boolean;
+}
+
+function parseRoundHoles(raw: unknown): ParsedHole[] {
+  if (!Array.isArray(raw)) return [];
+  const holes: ParsedHole[] = [];
+  for (const item of raw) {
+    if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+    const h = item as Record<string, unknown>;
+    const hole_no = Number(h.hole_no ?? h.hole);
+    const par = Number(h.par);
+    const gross_score = Number(h.gross_score ?? h.score);
+    if (
+      !Number.isInteger(hole_no) ||
+      hole_no < 1 ||
+      hole_no > 18 ||
+      !Number.isInteger(par) ||
+      par < 3 ||
+      par > 6 ||
+      !Number.isInteger(gross_score) ||
+      gross_score < 1 ||
+      gross_score > 25
+    ) {
+      continue;
+    }
+    const siRaw = Number(h.stroke_index ?? h.si);
+    const ydsRaw = Number(h.yardage_yds ?? h.yds);
+    holes.push({
+      hole_no,
+      par,
+      gross_score,
+      stroke_index: Number.isInteger(siRaw) && siRaw >= 1 && siRaw <= 18 ? siRaw : null,
+      yardage_yds: Number.isFinite(ydsRaw) && ydsRaw > 0 ? Math.round(ydsRaw) : null,
+    });
+  }
+  holes.sort((a, b) => a.hole_no - b.hole_no);
+  return holes;
+}
+
+function classifyParYardageBucket(par: number, yds: number): ParYardageBucketName | null {
+  if (par === 3) {
+    if (yds < 150) return "Par3 <150";
+    if (yds < 175) return "Par3 150-174";
+    if (yds < 200) return "Par3 175-199";
+    return "Par3 200+";
+  }
+  if (par === 4) {
+    if (yds < 350) return "Par4 <350";
+    if (yds < 400) return "Par4 350-399";
+    if (yds < 435) return "Par4 400-434";
+    return "Par4 435+";
+  }
+  if (par === 5) {
+    if (yds < 490) return "Par5 <490";
+    if (yds < 540) return "Par5 490-539";
+    return "Par5 540+";
+  }
+  return null;
+}
+
+function pctOf(count: number, total: number): number | null {
+  if (total <= 0) return null;
+  return round2((count / total) * 100);
+}
+
+export function computeScorecardAnalytics(rounds: Array<Record<string, unknown>>) {
+  const parsed: ParsedScorecardRound[] = [];
+  for (const r of rounds) {
+    const holes = parseRoundHoles(r.holes_json ?? r.holes);
+    if (holes.length === 0) continue;
+    const sumPar = holes.reduce((acc, h) => acc + h.par, 0);
+    const sumGross = holes.reduce((acc, h) => acc + h.gross_score, 0);
+    const roundPar = typeof r.par === "number" && Number.isInteger(r.par) && r.par > 0
+      ? r.par
+      : sumPar;
+    const roundGross =
+      typeof r.gross_score === "number" && Number.isInteger(r.gross_score) && r.gross_score > 0
+        ? r.gross_score
+        : sumGross;
+    const playedAt = typeof r.played_at === "string" && r.played_at.length >= 10
+      ? r.played_at
+      : "";
+    const allPar3 = holes.every((h) => h.par === 3);
+    parsed.push({
+      id: String(r.id ?? ""),
+      course_name: String(r.course_name ?? "Unknown"),
+      tee_name: String(r.tee_name ?? ""),
+      played_at: playedAt,
+      date: playedAt ? playedAt.slice(0, 10) : "",
+      round_format: String(r.round_format ?? "individual").trim().toLowerCase() || "individual",
+      par: roundPar,
+      gross_score: roundGross,
+      holes,
+      all_par3: allPar3,
+    });
+  }
+
+  if (parsed.length === 0) return null;
+
+  const isIndividual = (r: ParsedScorecardRound) => r.round_format === "individual";
+  const full18Ind = parsed.filter((r) => isIndividual(r) && !r.all_par3 && r.holes.length === 18);
+  const partialFullInd = parsed.filter(
+    (r) => isIndividual(r) && !r.all_par3 && r.holes.length >= 9 && r.holes.length < 18,
+  );
+  const par3Ind = parsed.filter((r) => isIndividual(r) && r.all_par3 && r.holes.length >= 6);
+  const fullCourseRounds = [...full18Ind, ...partialFullInd];
+
+  // Gross bell curve & Front 9 / Back 9 across 18-hole full individual rounds
+  const grosses = full18Ind.map((r) => r.gross_score);
+  const toPars = full18Ind.map((r) => r.gross_score - r.par);
+  const front9s = full18Ind.map((r) =>
+    r.holes.filter((h) => h.hole_no <= 9).reduce((s, h) => s + h.gross_score, 0)
+  );
+  const back9s = full18Ind.map((r) =>
+    r.holes.filter((h) => h.hole_no >= 10).reduce((s, h) => s + h.gross_score, 0)
+  );
+
+  const front9Avg = mean(front9s, 2);
+  const back9Avg = mean(back9s, 2);
+  const back9Fade =
+    front9Avg !== null && back9Avg !== null ? round2(back9Avg - front9Avg) : null;
+
+  const grossBellCurve = full18Ind.length > 0
+    ? {
+      mean: mean(grosses, 2),
+      median: percentile(grosses, 0.5),
+      sd: sampleStdDev(grosses),
+      min: Math.min(...grosses),
+      max: Math.max(...grosses),
+      to_par_mean: mean(toPars, 2),
+      to_par_median: percentile(toPars, 0.5),
+    }
+    : null;
+
+  // Hole-level accumulators across fullCourseRounds
+  const distCounts = {
+    eagle_plus: 0,
+    birdie: 0,
+    par: 0,
+    bogey: 0,
+    double: 0,
+    triple_plus: 0,
+  };
+  let totalFullHoles = 0;
+  let totalStrokesOverPar = 0;
+  let doublePlusCount = 0;
+  let doublePlusOverPar = 0;
+  let triplePlusCount = 0;
+  let triplePlusOverPar = 0;
+
+  const byPar: Record<3 | 4 | 5, number[]> = { 3: [], 4: [], 5: [] };
+  const byBucket = new Map<ParYardageBucketName, number[]>();
+  for (const b of PAR_YARDAGE_BUCKET_NAMES) byBucket.set(b, []);
+  const byChunk: Record<number, number[]> = { 1: [], 2: [], 3: [], 4: [], 5: [], 6: [] };
+  const carryOver: Record<
+    "after_birdie_plus" | "after_par" | "after_bogey" | "after_double" | "after_triple_plus",
+    number[]
+  > = {
+    after_birdie_plus: [],
+    after_par: [],
+    after_bogey: [],
+    after_double: [],
+    after_triple_plus: [],
+  };
+
+  const blowupHoles: Array<{
+    date: string;
+    course_name: string;
+    hole_no: number;
+    par: number;
+    yardage_yds: number | null;
+    gross_score: number;
+    to_par: number;
+  }> = [];
+
+  for (const r of fullCourseRounds) {
+    let prevHoleNo: number | null = null;
+    let prevRel: number | null = null;
+    for (const h of r.holes) {
+      const rel = h.gross_score - h.par;
+      totalFullHoles += 1;
+      totalStrokesOverPar += rel;
+
+      if (rel <= -2) distCounts.eagle_plus += 1;
+      else if (rel === -1) distCounts.birdie += 1;
+      else if (rel === 0) distCounts.par += 1;
+      else if (rel === 1) distCounts.bogey += 1;
+      else if (rel === 2) distCounts.double += 1;
+      else distCounts.triple_plus += 1;
+
+      if (rel >= 2) {
+        doublePlusCount += 1;
+        doublePlusOverPar += rel;
+      }
+      if (rel >= 3) {
+        triplePlusCount += 1;
+        triplePlusOverPar += rel;
+        blowupHoles.push({
+          date: r.date,
+          course_name: r.course_name,
+          hole_no: h.hole_no,
+          par: h.par,
+          yardage_yds: h.yardage_yds,
+          gross_score: h.gross_score,
+          to_par: rel,
+        });
+      }
+
+      if (h.par === 3 || h.par === 4 || h.par === 5) {
+        byPar[h.par].push(rel);
+      }
+
+      if (h.yardage_yds !== null) {
+        const b = classifyParYardageBucket(h.par, h.yardage_yds);
+        if (b) byBucket.get(b)!.push(rel);
+      }
+
+      const chunk = Math.floor((h.hole_no - 1) / 3) + 1;
+      if (chunk >= 1 && chunk <= 6) {
+        byChunk[chunk].push(rel);
+      }
+
+      if (prevRel !== null && prevHoleNo !== null && h.hole_no === prevHoleNo + 1) {
+        if (prevRel <= -1) carryOver.after_birdie_plus.push(rel);
+        else if (prevRel === 0) carryOver.after_par.push(rel);
+        else if (prevRel === 1) carryOver.after_bogey.push(rel);
+        else if (prevRel === 2) carryOver.after_double.push(rel);
+        else carryOver.after_triple_plus.push(rel);
+      }
+      prevHoleNo = h.hole_no;
+      prevRel = rel;
+    }
+  }
+
+  const roundsEquiv = totalFullHoles > 0 ? totalFullHoles / 18 : 0;
+  const formatDist = (count: number) => ({
+    count,
+    pct: pctOf(count, totalFullHoles),
+    per_18: roundsEquiv > 0 ? round2(count / roundsEquiv) : null,
+  });
+
+  const formatParGroup = (parNum: 3 | 4 | 5) => {
+    const rels = byPar[parNum];
+    const avgRel = mean(rels, 2);
+    const birdies = rels.filter((x) => x <= -1).length;
+    const doubles = rels.filter((x) => x >= 2).length;
+    const triples = rels.filter((x) => x >= 3).length;
+    return {
+      n: rels.length,
+      avg_to_par: avgRel,
+      avg_score: avgRel !== null ? round2(parNum + avgRel) : null,
+      birdie_plus_pct: pctOf(birdies, rels.length),
+      double_plus_pct: pctOf(doubles, rels.length),
+      triple_plus_pct: pctOf(triples, rels.length),
+    };
+  };
+
+  const parYardageBuckets: Record<
+    ParYardageBucketName,
+    {
+      n: number;
+      avg_to_par: number | null;
+      double_plus_count: number;
+      double_plus_pct: number | null;
+      triple_plus_count: number;
+      triple_plus_pct: number | null;
+    }
+  > = {} as never;
+
+  for (const b of PAR_YARDAGE_BUCKET_NAMES) {
+    const rels = byBucket.get(b)!;
+    const dbl = rels.filter((x) => x >= 2).length;
+    const trp = rels.filter((x) => x >= 3).length;
+    parYardageBuckets[b] = {
+      n: rels.length,
+      avg_to_par: mean(rels, 2),
+      double_plus_count: dbl,
+      double_plus_pct: pctOf(dbl, rels.length),
+      triple_plus_count: trp,
+      triple_plus_pct: pctOf(trp, rels.length),
+    };
+  }
+
+  const threeHoleChunks = [1, 2, 3, 4, 5, 6].map((chunk) => {
+    const rels = byChunk[chunk];
+    const avgHole = mean(rels, 2);
+    const dbl = rels.filter((x) => x >= 2).length;
+    const trp = rels.filter((x) => x >= 3).length;
+    return {
+      chunk,
+      label: CHUNK_LABELS[chunk],
+      n: rels.length,
+      avg_to_par_per_hole: avgHole,
+      avg_to_par_per_3_holes: avgHole !== null ? round2(avgHole * 3) : null,
+      double_plus_pct: pctOf(dbl, rels.length),
+      triple_plus_pct: pctOf(trp, rels.length),
+    };
+  });
+
+  const formatCarryOver = (rels: number[]) => {
+    const parOrBetter = rels.filter((x) => x <= 0).length;
+    const dbl = rels.filter((x) => x >= 2).length;
+    return {
+      n: rels.length,
+      next_hole_avg_to_par: mean(rels, 2),
+      par_or_better_pct: pctOf(parOrBetter, rels.length),
+      next_hole_double_plus_pct: pctOf(dbl, rels.length),
+    };
+  };
+
+  // Same-day multi-round sequencing across full18Ind
+  const byDay = new Map<string, ParsedScorecardRound[]>();
+  for (const r of full18Ind) {
+    if (!r.date) continue;
+    const list = byDay.get(r.date) ?? [];
+    list.push(r);
+    byDay.set(r.date, list);
+  }
+  const r1ToPars: number[] = [];
+  const r2ToPars: number[] = [];
+  const multiDays: Array<{
+    date: string;
+    rounds: Array<{ course_name: string; gross_score: number; to_par: number; played_at: string }>;
+  }> = [];
+
+  for (const [date, dayRounds] of [...byDay.entries()].sort(([a], [b]) => a.localeCompare(b))) {
+    if (dayRounds.length < 2) continue;
+    const sorted = [...dayRounds].sort((a, b) => a.played_at.localeCompare(b.played_at));
+    r1ToPars.push(sorted[0].gross_score - sorted[0].par);
+    r2ToPars.push(sorted[1].gross_score - sorted[1].par);
+    multiDays.push({
+      date,
+      rounds: sorted.map((r) => ({
+        course_name: r.course_name,
+        gross_score: r.gross_score,
+        to_par: r.gross_score - r.par,
+        played_at: r.played_at,
+      })),
+    });
+  }
+  const r1AvgTp = mean(r1ToPars, 2);
+  const r2AvgTp = mean(r2ToPars, 2);
+  const r2Vs1Delta = r1AvgTp !== null && r2AvgTp !== null ? round2(r2AvgTp - r1AvgTp) : null;
+
+  // Per-course controlled labs (courses with >= 2 full 18-hole individual rounds)
+  const byCourse = new Map<string, ParsedScorecardRound[]>();
+  for (const r of full18Ind) {
+    const list = byCourse.get(r.course_name) ?? [];
+    list.push(r);
+    byCourse.set(r.course_name, list);
+  }
+  const courseLabs = [...byCourse.entries()]
+    .filter(([, list]) => list.length >= 2)
+    .sort((a, b) => b[1].length - a[1].length || a[0].localeCompare(b[0]))
+    .map(([course_name, list]) => {
+      const sortedList = [...list].sort((a, b) => b.played_at.localeCompare(a.played_at));
+      const holeMap = new Map<
+        number,
+        {
+          hole_no: number;
+          par: number;
+          yardage_yds: number | null;
+          stroke_index: number | null;
+          rels: number[];
+          scores: number[];
+        }
+      >();
+      for (const r of sortedList) {
+        for (const h of r.holes) {
+          const entry = holeMap.get(h.hole_no) ?? {
+            hole_no: h.hole_no,
+            par: h.par,
+            yardage_yds: h.yardage_yds,
+            stroke_index: h.stroke_index,
+            rels: [],
+            scores: [],
+          };
+          entry.rels.push(h.gross_score - h.par);
+          entry.scores.push(h.gross_score);
+          holeMap.set(h.hole_no, entry);
+        }
+      }
+      const holeStats = [...holeMap.values()].map((h) => ({
+        hole_no: h.hole_no,
+        par: h.par,
+        yardage_yds: h.yardage_yds,
+        stroke_index: h.stroke_index,
+        avg_to_par: mean(h.rels, 2) ?? 0,
+        scores: h.scores,
+      }));
+      const worstHoles = [...holeStats]
+        .sort((a, b) => b.avg_to_par - a.avg_to_par || a.hole_no - b.hole_no)
+        .slice(0, 6);
+      const bestHoles = [...holeStats]
+        .sort((a, b) => a.avg_to_par - b.avg_to_par || a.hole_no - b.hole_no)
+        .slice(0, 4);
+
+      return {
+        course_name,
+        rounds_played: sortedList.length,
+        scores: sortedList.map((r) => r.gross_score),
+        avg_gross: mean(sortedList.map((r) => r.gross_score), 2),
+        avg_to_par: mean(sortedList.map((r) => r.gross_score - r.par), 2),
+        worst_holes: worstHoles,
+        best_holes: bestHoles,
+      };
+    });
+
+  // Sort blow-up holes by to_par desc, then date desc, then hole_no asc
+  blowupHoles.sort(
+    (a, b) => b.to_par - a.to_par || b.date.localeCompare(a.date) || a.hole_no - b.hole_no,
+  );
+
+  // Par-3 / Pitch-and-Putt summary
+  const par3Rels = par3Ind.flatMap((r) => r.holes.map((h) => h.gross_score - h.par));
+  const par3Dbl = par3Rels.filter((x) => x >= 2).length;
+  const par3Summary = par3Ind.length > 0
+    ? {
+      rounds_count: par3Ind.length,
+      total_holes: par3Rels.length,
+      avg_to_par_per_hole: mean(par3Rels, 2),
+      double_plus_count: par3Dbl,
+      double_plus_pct: pctOf(par3Dbl, par3Rels.length),
+    }
+    : null;
+
+  return {
+    full_rounds_count: full18Ind.length,
+    partial_full_rounds_count: partialFullInd.length,
+    par3_rounds_count: par3Ind.length,
+    total_full_course_holes: totalFullHoles,
+    gross_bell_curve: grossBellCurve,
+    front_9_avg: front9Avg,
+    back_9_avg: back9Avg,
+    back_9_fade_strokes: back9Fade,
+    score_distribution: {
+      eagle_plus: formatDist(distCounts.eagle_plus),
+      birdie: formatDist(distCounts.birdie),
+      par: formatDist(distCounts.par),
+      bogey: formatDist(distCounts.bogey),
+      double: formatDist(distCounts.double),
+      triple_plus: formatDist(distCounts.triple_plus),
+    },
+    double_plus_count: doublePlusCount,
+    triple_plus_count: triplePlusCount,
+    strokes_over_par_per_18: roundsEquiv > 0 ? round2(totalStrokesOverPar / roundsEquiv) : null,
+    double_plus_strokes_per_18: roundsEquiv > 0 ? round2(doublePlusOverPar / roundsEquiv) : null,
+    double_plus_pct_of_over_par: totalStrokesOverPar > 0
+      ? round2((doublePlusOverPar / totalStrokesOverPar) * 100)
+      : null,
+    triple_plus_strokes_per_18: roundsEquiv > 0 ? round2(triplePlusOverPar / roundsEquiv) : null,
+    par_breakdown: {
+      par_3: formatParGroup(3),
+      par_4: formatParGroup(4),
+      par_5: formatParGroup(5),
+    },
+    par_yardage_buckets: parYardageBuckets,
+    three_hole_chunks: threeHoleChunks,
+    emotional_carry_over: {
+      after_birdie_plus: formatCarryOver(carryOver.after_birdie_plus),
+      after_par: formatCarryOver(carryOver.after_par),
+      after_bogey: formatCarryOver(carryOver.after_bogey),
+      after_double: formatCarryOver(carryOver.after_double),
+      after_triple_plus: formatCarryOver(carryOver.after_triple_plus),
+    },
+    same_day_sequencing: {
+      multi_round_days: multiDays.length,
+      round_1_avg_to_par: r1AvgTp,
+      round_2_avg_to_par: r2AvgTp,
+      round_2_vs_1_delta: r2Vs1Delta,
+      days: multiDays,
+    },
+    course_labs: courseLabs,
+    blowup_holes: blowupHoles,
+    par3_summary: par3Summary,
+  };
+}
+
 export interface CourseAuditOptions {
   enabled_modules?: Record<string, unknown>;
 }
@@ -485,6 +1006,7 @@ export function computeCourseAuditAnalytics(
     round_shots_analyzed: roundShots.length,
     total_penalty_strokes: totalPenalties,
     gimme_count: gimmeCount,
+    scorecard_analytics: computeScorecardAnalytics(rounds),
     strokes_gained: {
       sg_off_the_tee: sgOttR,
       sg_approach: sgAppR,

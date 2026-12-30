@@ -59,10 +59,6 @@ jobs:
               "});\n"
           )
           pathlib.Path("web/config.js").write_text(config_js, encoding="utf-8")
-          pathlib.Path("web/public-config.json").write_text(
-              json.dumps({"supabase_url": url, "supabase_anon_key": anon_key}, indent=2) + "\n",
-              encoding="utf-8",
-          )
 
           html_files = sorted(pathlib.Path("web").rglob("*.html"))
           if not html_files:

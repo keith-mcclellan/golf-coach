@@ -2434,3 +2434,93 @@ test("ingest_trackman_session upgrades existing 0-shot scorecard rounds with ful
   assert.equal(out.rounds_result.shots_saved, 2);
   assert.equal(out.rounds_result.skipped_duplicates, 1);
 });
+
+test("ingest_trackman_session persists sanitized holes_json, par, total_distance_yds, and upgrades 0-hole scorecards in place", async () => {
+  const { handleMcpRequest } = await loadProtocolModule();
+  const { jwks, signJwt } = await createEs256TestKeypair();
+  const token = await signJwt({});
+
+  const patchedRounds: Array<Record<string, unknown>> = [];
+  const insertedRounds: Array<Record<string, unknown>> = [];
+
+  const { fetchImpl } = createMockFetch(jwks, (url, method, _headers, bodyText) => {
+    if (url.includes("/rest/v1/virtual_rounds") && method === "GET") {
+      if (url.includes("external_round_id=eq.existing-empty-holes")) {
+        return new Response(
+          JSON.stringify([{ id: "vr-upgrade-holes", external_round_id: "existing-empty-holes", holes_json: [] }]),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      return new Response(JSON.stringify([]), { status: 200, headers: { "content-type": "application/json" } });
+    }
+    if (url.includes("/rest/v1/round_shots") && method === "GET") {
+      return new Response(JSON.stringify([]), { status: 200, headers: { "content-type": "application/json" } });
+    }
+    if (url.includes("/rest/v1/virtual_rounds") && method === "PATCH") {
+      const parsed = JSON.parse(bodyText ?? "{}");
+      patchedRounds.push(parsed);
+      return new Response(JSON.stringify([{ id: "vr-upgrade-holes", ...parsed }]), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    }
+    if (url.includes("/rest/v1/virtual_rounds") && method === "POST") {
+      const parsed = JSON.parse(bodyText ?? "{}");
+      insertedRounds.push(parsed);
+      return new Response(JSON.stringify([{ id: "vr-new-holes", ...parsed }]), {
+        status: 201,
+        headers: { "content-type": "application/json" },
+      });
+    }
+    return undefined;
+  });
+
+  const res = await handleMcpRequest(
+    new Request(`${SUPABASE_URL}/functions/v1/mcp`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 706,
+        method: "tools/call",
+        params: {
+          name: "ingest_trackman_session",
+          arguments: {
+            rounds: [
+              {
+                external_round_id: "existing-empty-holes",
+                course_name: "Pinehurst No.2",
+                tee_name: "Tufts",
+                par: 72,
+                total_distance_yds: 6307,
+                round_format: "individual",
+                gross_score: 84,
+                played_at: "2026-12-29T20:20:00Z",
+                holes: [
+                  { hole_no: 1, par: 4, stroke_index: 11, yardage_yds: 376, gross_score: 5 },
+                  { hole_no: 2, par: 4, stroke_index: 3, yardage_yds: 411, gross_score: 5 },
+                ],
+                shots: [],
+              },
+            ],
+          },
+        },
+      }),
+    }),
+    {
+      supabaseUrl: SUPABASE_URL,
+      supabaseAnonKey: SUPABASE_ANON_KEY,
+      webAppBaseUrl: WEB_APP_BASE_URL,
+      fetchImpl,
+    },
+  );
+  const body = await res.json();
+  assert.equal(body.result.isError, false);
+  const out = JSON.parse(body.result.content[0].text);
+  assert.equal(out.rounds_result.rounds_upgraded, 1);
+  assert.equal(insertedRounds.length, 0);
+  assert.equal(patchedRounds.length, 1);
+  assert.equal(patchedRounds[0].par, 72);
+  assert.equal(patchedRounds[0].total_distance_yds, 6307);
+  assert.equal((patchedRounds[0].holes_json as unknown[]).length, 2);
+});
