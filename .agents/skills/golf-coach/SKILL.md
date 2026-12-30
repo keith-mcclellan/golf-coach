@@ -50,12 +50,18 @@ python3 tools/ingest_youtube_coach.py \
 
 After upload, ask the agent to run `search_coaching_history(scope="coach_knowledge", query=...)` across core topics and persist a compact Coach Model via `save_coaching_note(entry_type="coach_model_synthesis", channel_handle="@ExampleCoachChannel", coach_name="Example Coach", distilled_model_json={...})`.
 
-### 2. Read-Only TrackMan GraphQL Exporter & Batch Push (`tools/export_trackman_player_data.py`)
-Runs strictly on the golfer's machine — zero TrackMan tokens ever touch Supabase:
+### 2. Zero-Extension TrackMan GraphQL Auth & Exporter (`tools/trackman_auth.mjs` + `tools/export_trackman_player_data.py`)
+Runs strictly on the golfer's machine with zero Chrome extensions and zero third-party packages — TrackMan Bearer tokens stay encrypted in macOS Keychain (`golf-coach-trackman-token`) and never touch Supabase or chat output:
 
 ```bash
-# Export from TrackMan portal GraphQL (prompts securely for TrackMan Bearer token) and save PII-free 0600 JSON
-python3 tools/export_trackman_player_data.py --rounds 25 --days 60 --out trackman_export.json
+# Check cached ~7-day TrackMan token status (never prints token)
+node tools/trackman_auth.mjs status
+
+# Ensure valid TrackMan token (reuses Keychain -> silent headless refresh if portal session cookie is active -> isolated Chrome login only once ~every 30 days)
+node tools/trackman_auth.mjs ensure
+
+# Export full shot-by-shot Virtual Golf rounds, practice sessions, HCP, and club gapping directly via TrackMan GraphQL
+python3 tools/export_trackman_player_data.py --browser-auth --rounds 25 --days 60 --out trackman_export.json
 
 # Push an existing export JSON directly to Supabase without re-entering a TrackMan token
 python3 tools/export_trackman_player_data.py \

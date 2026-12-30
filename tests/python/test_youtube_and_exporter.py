@@ -875,6 +875,117 @@ class TestTrackManExporterAndBatchPush(unittest.TestCase):
         # Round 3 outdoor_grass preserved
         self.assertEqual(payloads[1]["rounds"][0]["env_context"], "outdoor_grass")
 
+    def test_build_batch_import_round_payloads_includes_holes_par_distance_format_and_putting(self) -> None:
+        mod = self._mod()
+        export_data = {
+            "virtual_rounds": [
+                {
+                    "id": "round-holes-001",
+                    "course": "Pinehurst Example No 2",
+                    "tee_name": "Tufts",
+                    "started_at": "2026-12-29T20:20:00Z",
+                    "date": "2026-12-29",
+                    "par": 72,
+                    "total_distance_yds": 6307,
+                    "gross_score": 84,
+                    "is_team_scorecard": False,
+                    "game_settings": {
+                        "gamePlay": "StrokePlay",
+                        "puttingSettings": {
+                            "puttingMode": "Auto",
+                            "gimmieDistance": 2.4384,
+                            "autoGimmie": True,
+                        },
+                    },
+                    "holes": [
+                        {
+                            "hole": 1,
+                            "par": 4,
+                            "stroke_index": 11,
+                            "distance_yds": 376,
+                            "gross": 5,
+                            "putts": 2,
+                            "gimme_given": True,
+                            "shots": [
+                                {
+                                    "shot_number": 1,
+                                    "club": "Driver",
+                                    "launch_lie": "Tee",
+                                    "final_lie": "Fairway",
+                                    "penalty_strokes": 0,
+                                    "metrics": {"carry_yds": 235.0, "distance_from_pin_yds": 141.0},
+                                }
+                            ],
+                        }
+                    ],
+                },
+                {
+                    "id": "round-team-002",
+                    "course": "Pinehurst Example No 2",
+                    "tee_name": "Tufts",
+                    "started_at": "2026-12-18T20:24:34Z",
+                    "par": 72,
+                    "total_distance_yds": 6307,
+                    "gross_score": 84,
+                    "is_team_scorecard": True,
+                    "game_settings": {"gamePlay": "AlternateShot"},
+                    "holes": [],
+                },
+            ]
+        }
+        payloads = mod.build_batch_import_round_payloads(export_data)
+        self.assertEqual(len(payloads), 1)
+        r1, r2 = payloads[0]["rounds"]
+        self.assertEqual(r1["par"], 72)
+        self.assertEqual(r1["total_distance_yds"], 6307)
+        self.assertEqual(r1["round_format"], "individual")
+        self.assertEqual(r1["played_at"], "2026-12-29T20:20:00Z")
+        self.assertEqual(r1["putting_settings_json"]["putting_mode"], "Auto")
+        self.assertEqual(r1["putting_settings_json"]["gimme_circle_ft"], 8.0)
+        self.assertEqual(len(r1["holes"]), 1)
+        self.assertEqual(
+            r1["holes"][0],
+            {
+                "hole_no": 1,
+                "par": 4,
+                "stroke_index": 11,
+                "yardage_yds": 376,
+                "gross_score": 5,
+                "putts": 2,
+                "gimme_given": True,
+            },
+        )
+        self.assertEqual(r2["round_format"], "alternate")
+
+    def test_load_trackman_token_from_keychain_and_browser_auth_helper(self) -> None:
+        mod = self._mod()
+        fake_tok = "eyJhbGciOiJSUzI1NiJ9.eyJleHAiOjE5OTk5OTk5OTl9.synthetic_sig_12345"
+        fake_proc = subprocess.CompletedProcess(
+            args=["security"], returncode=0, stdout=f"{fake_tok}\n", stderr=""
+        )
+        with (
+            mock.patch.object(mod.sys, "platform", "darwin"),
+            mock.patch.object(mod.subprocess, "run", return_value=fake_proc) as run_mock,
+        ):
+            tok = mod.read_trackman_token_from_store()
+        self.assertEqual(tok, fake_tok)
+        self.assertIn("find-generic-password", run_mock.call_args[0][0])
+
+        # Verify ensure_trackman_token_via_browser invokes tools/trackman_auth.mjs ensure then reads Keychain
+        ok_auth = subprocess.CompletedProcess(
+            args=["node"], returncode=0, stdout='{"ok":true,"valid":true}\n', stderr=""
+        )
+        with (
+            mock.patch.object(mod.subprocess, "run", return_value=ok_auth) as auth_mock,
+            mock.patch.object(mod, "read_trackman_token_from_store", return_value=fake_tok),
+        ):
+            got = mod.ensure_trackman_token_via_browser()
+        self.assertEqual(got, fake_tok)
+        cmd = auth_mock.call_args[0][0]
+        self.assertEqual(cmd[0], "node")
+        self.assertTrue(cmd[1].endswith("trackman_auth.mjs"))
+        self.assertEqual(cmd[2], "ensure")
+
     def test_build_batch_import_practice_payloads_schema_and_limits(self) -> None:
         mod = self._mod()
         export_data = {
@@ -1440,6 +1551,7 @@ class TestThinPromptsAndHygiene(unittest.TestCase):
         owned_files = [
             REPO_ROOT / "tools" / "ingest_youtube_coach.py",
             REPO_ROOT / "tools" / "export_trackman_player_data.py",
+            REPO_ROOT / "tools" / "trackman_auth.mjs",
             REPO_ROOT / "docs" / "gemini_custom_gem_prompt.md",
             REPO_ROOT / ".agents" / "skills" / "golf-coach" / "SKILL.md",
         ]

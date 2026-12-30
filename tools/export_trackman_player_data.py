@@ -40,8 +40,10 @@ import getpass
 import json
 import math
 import os
+from pathlib import Path
 import re
 import statistics
+import subprocess
 import sys
 import time
 import urllib.error
@@ -51,6 +53,8 @@ from collections import defaultdict
 from typing import Any
 
 GRAPHQL_URL = "https://api.trackmangolf.com/graphql"
+KEYCHAIN_SERVICE = "golf-coach-trackman-token"
+KEYCHAIN_ACCOUNT = "default"
 
 # TrackMan GraphQL returns pure SI units (m/s and meters)
 MPS_TO_MPH = 2.2369362920544
@@ -561,6 +565,63 @@ def normalize_token(raw: str) -> str:
     return tok
 
 
+def read_trackman_token_from_store() -> str | None:
+    """Read cached TrackMan Bearer token from macOS Keychain (or 0600 fallback file on Linux)."""
+    if sys.platform == "darwin":
+        try:
+            proc = subprocess.run(
+                [
+                    "/usr/bin/security",
+                    "find-generic-password",
+                    "-w",
+                    "-s",
+                    KEYCHAIN_SERVICE,
+                    "-a",
+                    KEYCHAIN_ACCOUNT,
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=10,
+            )
+            if proc.returncode == 0 and proc.stdout.strip():
+                return normalize_token(proc.stdout)
+        except (OSError, subprocess.SubprocessError):
+            return None
+        return None
+
+    tok_file = Path.home() / ".config" / "golf-coach" / "trackman_token.json"
+    if not tok_file.is_file():
+        return None
+    try:
+        parsed = json.loads(tok_file.read_text(encoding="utf-8"))
+        tok = parsed.get("token") if isinstance(parsed, dict) else None
+        return normalize_token(tok) if isinstance(tok, str) and tok.strip() else None
+    except (OSError, json.JSONDecodeError):
+        return None
+
+
+def ensure_trackman_token_via_browser(
+    force_login: bool = False,
+    no_headless: bool = False,
+    timeout_sec: int = 300,
+) -> str:
+    """Invoke local zero-dependency tools/trackman_auth.mjs to ensure a valid cached Bearer token."""
+    helper_path = Path(__file__).resolve().parent / "trackman_auth.mjs"
+    if not helper_path.is_file():
+        raise TrackManAuthError(f"Missing browser auth helper: {helper_path}")
+    cmd = ["node", str(helper_path), "login" if force_login else "ensure", "--timeout", str(int(timeout_sec))]
+    if no_headless:
+        cmd.append("--no-headless")
+    proc = subprocess.run(cmd, capture_output=False, text=True, check=False)
+    if proc.returncode != 0:
+        raise TrackManAuthError(f"TrackMan browser login helper failed (exit {proc.returncode}).")
+    token = read_trackman_token_from_store()
+    if not token or len(token) < 20:
+        raise TrackManAuthError("TrackMan browser login succeeded but no token was found in secure storage.")
+    return token
+
+
 class NoRedirectHandler(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         if fp is not None:
@@ -763,6 +824,7 @@ def normalize_scorecard(sc: dict[str, Any], include_location: bool = False) -> d
         "kind": sc.get("kind"),
         "is_team_scorecard": sc.get("isTeamScorecard"),
         "is_tournament": sc.get("isTournamentScore"),
+        "started_at": sc.get("startedAt") or sc.get("createdAt"),
         "date": (sc.get("startedAt") or sc.get("createdAt") or "")[:10] or None,
         "course": (sc.get("course") or {}).get("displayName"),
         "tee_name": sc.get("teeName"),
@@ -1228,8 +1290,38 @@ def build_batch_import_round_payloads(
         env_context = "outdoor_grass" if rd.get("env_context") == "outdoor_grass" else "indoor_mat"
         raw_gross = rd.get("gross_score")
         gross_score = raw_gross if isinstance(raw_gross, int) and not isinstance(raw_gross, bool) else None
+        raw_par = rd.get("par")
+        par_val = raw_par if isinstance(raw_par, int) and not isinstance(raw_par, bool) and 9 <= raw_par <= 100 else None
+        raw_dist = clean_num(rd.get("total_distance_yds"), positive_only=True)
+        total_distance_yds = int(round(raw_dist)) if raw_dist is not None else None
         played_at = _normalize_round_played_at(rd)
 
+        game_settings = rd.get("game_settings") if isinstance(rd.get("game_settings"), dict) else {}
+        raw_gameplay = str(game_settings.get("gamePlay") or rd.get("round_format") or "").strip().lower()
+        if "alternate" in raw_gameplay or "foursome" in raw_gameplay:
+            round_format = "alternate"
+        elif "scramble" in raw_gameplay:
+            round_format = "scramble"
+        elif rd.get("is_team_scorecard") is True:
+            round_format = "team"
+        else:
+            round_format = "individual"
+
+        putting_settings_json: dict[str, Any] = {}
+        raw_putting = game_settings.get("puttingSettings")
+        if isinstance(raw_putting, dict):
+            if raw_putting.get("puttingMode"):
+                putting_settings_json["putting_mode"] = sanitize_text(raw_putting.get("puttingMode"), 48)
+            if isinstance(raw_putting.get("autoGimmie"), bool):
+                putting_settings_json["auto_putt_mode"] = "auto_gimme" if raw_putting["autoGimmie"] else "manual"
+            gimme_m = clean_num(raw_putting.get("gimmieDistance"), positive_only=True)
+            if gimme_m is not None:
+                putting_settings_json["gimme_circle_ft"] = round(gimme_m * M_TO_FT, 1)
+        stimp = clean_num(rd.get("green_stimp"), positive_only=True)
+        if stimp is not None:
+            putting_settings_json["green_stimp"] = round(stimp, 1)
+
+        hole_summaries: list[dict[str, Any]] = []
         flat_shots: list[dict[str, Any]] = []
         holes = rd.get("holes")
         if isinstance(holes, list) and holes:
@@ -1242,6 +1334,32 @@ def build_batch_import_round_payloads(
                 hole_shots = hole.get("shots") or []
                 hole_gimme = hole.get("gimme_given") is True
                 hole_dist = _clean_non_negative_num(hole.get("distance_yds"))
+                hole_par = hole.get("par")
+                hole_gross = hole.get("gross") if hole.get("gross") is not None else hole.get("gross_score")
+                if (
+                    isinstance(hole_par, int)
+                    and not isinstance(hole_par, bool)
+                    and 3 <= hole_par <= 6
+                    and isinstance(hole_gross, int)
+                    and not isinstance(hole_gross, bool)
+                    and 1 <= hole_gross <= 25
+                ):
+                    h_entry: dict[str, Any] = {
+                        "hole_no": hole_no,
+                        "par": hole_par,
+                        "gross_score": hole_gross,
+                    }
+                    si = hole.get("stroke_index")
+                    if isinstance(si, int) and not isinstance(si, bool) and 1 <= si <= 18:
+                        h_entry["stroke_index"] = si
+                    if hole_dist is not None and hole_dist > 0:
+                        h_entry["yardage_yds"] = int(round(hole_dist))
+                    putts_val = hole.get("putts")
+                    if isinstance(putts_val, int) and not isinstance(putts_val, bool) and 0 <= putts_val <= 10:
+                        h_entry["putts"] = putts_val
+                    if hole_gimme:
+                        h_entry["gimme_given"] = True
+                    hole_summaries.append(h_entry)
 
                 for idx, sh in enumerate(hole_shots):
                     if len(flat_shots) >= shots_limit:
@@ -1321,17 +1439,25 @@ def build_batch_import_round_payloads(
                     }
                 )
 
-        normalized_rounds.append(
-            {
-                "external_round_id": external_round_id,
-                "course_name": course_name,
-                "tee_name": tee_name,
-                "env_context": env_context,
-                "gross_score": gross_score,
-                "played_at": played_at,
-                "shots": flat_shots,
-            }
-        )
+        round_item: dict[str, Any] = {
+            "external_round_id": external_round_id,
+            "course_name": course_name,
+            "tee_name": tee_name,
+            "env_context": env_context,
+            "gross_score": gross_score,
+            "round_format": round_format,
+            "played_at": played_at,
+            "shots": flat_shots,
+        }
+        if par_val is not None:
+            round_item["par"] = par_val
+        if total_distance_yds is not None:
+            round_item["total_distance_yds"] = total_distance_yds
+        if hole_summaries:
+            round_item["holes"] = hole_summaries
+        if putting_settings_json:
+            round_item["putting_settings_json"] = putting_settings_json
+        normalized_rounds.append(round_item)
 
     if not normalized_rounds:
         return []
@@ -1599,6 +1725,21 @@ def main() -> int:
         action="store_true",
         help="Allow http://127.0.0.1 or http://localhost for --push-url during local testing",
     )
+    parser.add_argument(
+        "--use-keychain",
+        action="store_true",
+        help="Read cached TrackMan Bearer token from macOS Keychain (or ~/.config/golf-coach/trackman_token.json)",
+    )
+    parser.add_argument(
+        "--browser-auth",
+        action="store_true",
+        help="Automatically ensure/refresh TrackMan Bearer token via isolated Chrome login (tools/trackman_auth.mjs)",
+    )
+    parser.add_argument(
+        "--force-login",
+        action="store_true",
+        help="With --browser-auth, force interactive TrackMan Chrome login even if a cached token exists",
+    )
     args = parser.parse_args()
 
     export: dict[str, Any]
@@ -1614,6 +1755,20 @@ def main() -> int:
             return 1
     else:
         raw_token = os.environ.get("TRACKMAN_TOKEN", "").strip()
+        if not raw_token and args.browser_auth:
+            try:
+                raw_token = ensure_trackman_token_via_browser(force_login=args.force_login)
+            except TrackManAuthError as e:
+                print(f"\nAUTH ERROR: {e}", file=sys.stderr)
+                return 2
+        elif not raw_token and args.use_keychain:
+            raw_token = read_trackman_token_from_store() or ""
+            if not raw_token:
+                print(
+                    "Error: No TrackMan token found in secure storage. Run with --browser-auth or `node tools/trackman_auth.mjs ensure`.",
+                    file=sys.stderr,
+                )
+                return 2
         if not raw_token:
             print("\nTrackMan Read-Only Data Exporter")
             print("Paste your Authorization header value from portal.trackmangolf.com DevTools")
