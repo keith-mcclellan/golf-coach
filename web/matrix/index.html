@@ -45,8 +45,8 @@
           <h2 id="signin-heading">Sign In (Direct First-Party Session)</h2>
           <p class="security-notice">
             Signing in directly here issues a first-party browser JWT without a third-party OAuth
-            <code>client_id</code>, unlocking PostgreSQL RLS writes for locked focus rules and
-            teammate consent links.
+            <code>client_id</code>, giving you full visual management of your bag matrix, coaching
+            focus rules, and incoming cross-user teammate consent approvals.
           </p>
           <form id="signin-form" novalidate>
             <div class="form-grid">
@@ -400,11 +400,11 @@
 
           <!-- TAB 4: Locked Focus Rules -->
           <div id="panel-focus" role="tabpanel" aria-labelledby="tab-focus" class="card" hidden="until-found">
-            <h2 id="focus-heading">Locked Focus Rules (Web-Session Only)</h2>
+            <h2 id="focus-heading">Coaching Focus Rules</h2>
             <p class="security-notice">
-              Security boundary: Third-party MCP OAuth clients are strictly blocked by PostgreSQL
-              RLS and database triggers from modifying <code>coaching_arcs.focus_rules_json</code>.
-              Changes here take effect immediately for your next coaching conversation.
+              Review and edit <code>coaching_arcs.focus_rules_json</code> visually here or ask your
+              authenticated MCP coach to update them explicitly. Changes take effect immediately for
+              your next coaching conversation.
             </p>
 
             <div class="field-group">

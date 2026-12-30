@@ -775,14 +775,17 @@ test("save_coaching_note supports shot_exclusion, EXIF-stripped yardage_note upl
   assert.equal(synthesisBody.end_sec, 0);
 });
 
-test("manage_profile_and_arc rejects focus_rules/team_links, blocks peak overhauls, allows off_season_rebuild, and errors on 0-row arc_id", async () => {
+test("manage_profile_and_arc writes sanitized focus_rules_json, supports safe owner upsert_team_link, blocks peak overhauls, allows off_season_rebuild, and errors on 0-row arc_id", async () => {
   const { handleMcpRequest } = await loadProtocolModule();
   const { jwks, signJwt } = await createEs256TestKeypair();
   const token = await signJwt({});
   const existingArcId = "eeeeeeee-5555-4555-8555-555555555555";
   const missingArcId = "ffffffff-6666-4666-8666-666666666666";
+  const teammateUuid = "22222222-2222-4222-8222-222222222222";
 
   let currentSeasonPhase = "in_season_peak";
+  let lastArcPatchBody: Record<string, unknown> | null = null;
+  const teamLinkInserts: Array<Record<string, unknown>> = [];
   const { fetchImpl, calls } = createMockFetch(jwks, (url, method, _headers, bodyText) => {
     if (url.includes("/rest/v1/golfer_profiles") && method === "GET") {
       return new Response(JSON.stringify([{ season_phase: currentSeasonPhase }]), {
@@ -798,12 +801,21 @@ test("manage_profile_and_arc rejects focus_rules/team_links, blocks peak overhau
     }
     if (url.includes("/rest/v1/coaching_arcs") && method === "PATCH") {
       if (url.includes(existingArcId)) {
-        return new Response(JSON.stringify([{ id: existingArcId, ...JSON.parse(bodyText ?? "{}") }]), {
+        lastArcPatchBody = JSON.parse(bodyText ?? "{}");
+        return new Response(JSON.stringify([{ id: existingArcId, ...lastArcPatchBody }]), {
           status: 200,
           headers: { "content-type": "application/json" },
         });
       }
       return new Response(JSON.stringify([]), { status: 200, headers: { "content-type": "application/json" } });
+    }
+    if (url.includes("/rest/v1/team_links") && method === "POST") {
+      const parsed = JSON.parse(bodyText ?? "{}");
+      teamLinkInserts.push(parsed);
+      return new Response(JSON.stringify([{ id: `tl-${teamLinkInserts.length}`, ...parsed }]), {
+        status: 201,
+        headers: { "content-type": "application/json" },
+      });
     }
     return undefined;
   });
@@ -815,29 +827,7 @@ test("manage_profile_and_arc rejects focus_rules/team_links, blocks peak overhau
     fetchImpl,
   };
 
-  for (const forbiddenPayload of [
-    { action: "update_arc", focus_rules: ["never change grip"] },
-    { action: "update_arc", arc: { focus_rules_json: { locked: true } } },
-    { action: "update_profile", team_links: [{ teammate_user_id: "22222222-2222-4222-8222-222222222222" }] },
-  ]) {
-    const res = await handleMcpRequest(
-      new Request(`${SUPABASE_URL}/functions/v1/mcp`, {
-        method: "POST",
-        headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
-        body: JSON.stringify({
-          jsonrpc: "2.0",
-          id: 30,
-          method: "tools/call",
-          params: { name: "manage_profile_and_arc", arguments: forbiddenPayload },
-        }),
-      }),
-      config,
-    );
-    const body = await res.json();
-    assert.equal(body.result.isError, true);
-    assert.match(body.result.content[0].text, /focus_rules|team_links/i);
-  }
-
+  // Peak & tournament_week MUST still block mechanical arc overhauls
   for (const phase of ["in_season_peak", "tournament_week"]) {
     currentSeasonPhase = phase;
     const res = await handleMcpRequest(
@@ -866,10 +856,138 @@ test("manage_profile_and_arc rejects focus_rules/team_links, blocks peak overhau
     assert.match(body.result.content[0].text, /season_phase|overhaul/i);
   }
 
+  // Team link safety: reject self-activation of registered user invite, self-link, and dirty non-numeric partner JSON
+  for (const badTeamArgs of [
+    {
+      action: "upsert_team_link",
+      teammate_user_id: teammateUuid,
+      teammate_label: "Registered Buddy",
+      status: "active",
+    },
+    {
+      action: "upsert_team_link",
+      teammate_user_id: "11111111-1111-4111-8111-111111111111", // self-link
+      teammate_label: "Me",
+    },
+    {
+      action: "upsert_team_link",
+      teammate_label: "Bad Stats Partner",
+      imported_stats_json: { Driver: { note: "<script>alert(1)</script>" } },
+    },
+  ]) {
+    const res = await handleMcpRequest(
+      new Request(`${SUPABASE_URL}/functions/v1/mcp`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 310,
+          method: "tools/call",
+          params: { name: "manage_profile_and_arc", arguments: badTeamArgs },
+        }),
+      }),
+      config,
+    );
+    const body = await res.json();
+    assert.equal(body.result.isError, true);
+  }
+
   const writeCallsBeforeHappy = calls.filter(
     (c) => c.url.includes("/rest/v1/") && (c.method === "POST" || c.method === "PATCH"),
   );
   assert.equal(writeCallsBeforeHappy.length, 0);
+
+  // Happy path: update_arc with focus_rules_json succeeds (even during in_season_peak when NOT a mechanical overhaul)
+  currentSeasonPhase = "in_season_peak";
+  const focusRulesRes = await handleMcpRequest(
+    new Request(`${SUPABASE_URL}/functions/v1/mcp`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 311,
+        method: "tools/call",
+        params: {
+          name: "manage_profile_and_arc",
+          arguments: {
+            action: "update_arc",
+            arc_id: existingArcId,
+            focus_rules_json: {
+              max_cues: 99,
+              locked_drill_focus: "<b>Trail-hand thumb/index pinch</b> across all clubs",
+              coach_override_notes: "Coach is NOT concerned about past parallel.",
+              banned_topics: ["past parallel", "PAST PARALLEL", "<script>x()</script>over-swing length"],
+            },
+          },
+        },
+      }),
+    }),
+    config,
+  );
+  const focusRulesBody = await focusRulesRes.json();
+  assert.equal(focusRulesBody.result.isError, false);
+  assert.ok(lastArcPatchBody);
+  assert.deepEqual(lastArcPatchBody.focus_rules_json, {
+    max_cues: 5,
+    locked_drill_focus: "Trail-hand thumb/index pinch across all clubs",
+    coach_override_notes: "Coach is NOT concerned about past parallel.",
+    banned_topics: ["past parallel", "over-swing length"],
+  });
+
+  // Happy path: upsert_team_link for external partner (active) and registered user invite (pending)
+  const extPartnerRes = await handleMcpRequest(
+    new Request(`${SUPABASE_URL}/functions/v1/mcp`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 312,
+        method: "tools/call",
+        params: {
+          name: "manage_profile_and_arc",
+          arguments: {
+            action: "upsert_team_link",
+            teammate_label: "Sim League Partner",
+            imported_stats_json: { Driver: 255, "7 Iron": { median_carry_yds: 162, p25_carry_yds: 155 } },
+          },
+        },
+      }),
+    }),
+    config,
+  );
+  assert.equal((await extPartnerRes.json()).result.isError, false);
+  assert.equal(teamLinkInserts[0].teammate_user_id, null);
+  assert.equal(teamLinkInserts[0].status, "active");
+  assert.equal(teamLinkInserts[0].share_scope, "aggregated_stats_only");
+  assert.deepEqual(teamLinkInserts[0].imported_stats_json, {
+    Driver: 255,
+    "7 Iron": { median_carry_yds: 162, p25_carry_yds: 155 },
+  });
+
+  const invitePartnerRes = await handleMcpRequest(
+    new Request(`${SUPABASE_URL}/functions/v1/mcp`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 313,
+        method: "tools/call",
+        params: {
+          name: "manage_profile_and_arc",
+          arguments: {
+            action: "upsert_team_link",
+            teammate_user_id: teammateUuid,
+            teammate_label: "Registered Partner",
+          },
+        },
+      }),
+    }),
+    config,
+  );
+  assert.equal((await invitePartnerRes.json()).result.isError, false);
+  assert.equal(teamLinkInserts[1].teammate_user_id, teammateUuid);
+  assert.equal(teamLinkInserts[1].status, "pending");
+  assert.equal(teamLinkInserts[1].share_scope, "aggregated_stats_only");
 
   // Happy path: onboard
   const onboardRes = await handleMcpRequest(
@@ -1932,4 +2050,247 @@ test("P1-6 regression: save_coaching_note rejects keeper_48h on new feel_cue INS
   assert.ok(insertedRow);
   assert.equal(insertedRow.first_tested_at, new Date(fixedNowMs).toISOString());
   assert.equal(insertedRow.retention_verified_at, null);
+});
+
+test("ingest_trackman_session directly ingests TrackMan rounds and practice_sessions batches via MCP with dedup & measurement whitelist", async () => {
+  const { handleMcpRequest } = await loadProtocolModule();
+  const { jwks, signJwt } = await createEs256TestKeypair();
+  const token = await signJwt({});
+
+  const insertedRounds: Array<Record<string, unknown>> = [];
+  const insertedRoundShots: Array<Record<string, unknown>> = [];
+  const insertedSessions: Array<Record<string, unknown>> = [];
+  const insertedPracticeShots: Array<Record<string, unknown>> = [];
+
+  const { fetchImpl } = createMockFetch(jwks, (url, method, _headers, bodyText) => {
+    if (url.includes("/rest/v1/virtual_rounds") && method === "GET") {
+      return new Response(JSON.stringify([]), { status: 200, headers: { "content-type": "application/json" } });
+    }
+    if (url.includes("/rest/v1/virtual_rounds") && method === "POST") {
+      const parsed = JSON.parse(bodyText ?? "{}");
+      insertedRounds.push(parsed);
+      return new Response(JSON.stringify([{ id: `vr-${insertedRounds.length}`, ...parsed }]), {
+        status: 201,
+        headers: { "content-type": "application/json" },
+      });
+    }
+    if (url.includes("/rest/v1/round_shots") && method === "POST") {
+      const rows = JSON.parse(bodyText ?? "[]");
+      insertedRoundShots.push(...rows);
+      return new Response(JSON.stringify(rows), { status: 201, headers: { "content-type": "application/json" } });
+    }
+    if (url.includes("/rest/v1/sessions") && method === "GET") {
+      return new Response(JSON.stringify([]), { status: 200, headers: { "content-type": "application/json" } });
+    }
+    if (url.includes("/rest/v1/sessions") && method === "POST") {
+      const parsed = JSON.parse(bodyText ?? "{}");
+      insertedSessions.push(parsed);
+      return new Response(JSON.stringify([{ id: `ps-${insertedSessions.length}`, ...parsed }]), {
+        status: 201,
+        headers: { "content-type": "application/json" },
+      });
+    }
+    if (url.includes("/rest/v1/shots") && method === "POST") {
+      const rows = JSON.parse(bodyText ?? "[]");
+      insertedPracticeShots.push(...rows);
+      return new Response(JSON.stringify(rows), { status: 201, headers: { "content-type": "application/json" } });
+    }
+    return undefined;
+  });
+
+  const config = {
+    supabaseUrl: SUPABASE_URL,
+    supabaseAnonKey: SUPABASE_ANON_KEY,
+    webAppBaseUrl: WEB_APP_BASE_URL,
+    fetchImpl,
+  };
+
+  // 1) Ingest rounds + practice_sessions directly over MCP (with duplicate external_round_id skipped!)
+  const res = await handleMcpRequest(
+    new Request(`${SUPABASE_URL}/functions/v1/mcp`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 701,
+        method: "tools/call",
+        params: {
+          name: "ingest_trackman_session",
+          arguments: {
+            rounds: [
+              {
+                external_round_id: "sim-round-001",
+                course_name: "Indoor Sim Course",
+                tee_name: "Blue",
+                env_context: "indoor_mat",
+                gross_score: 79,
+                played_at: "2026-12-29T16:00:00Z",
+                shots: [
+                  {
+                    hole_no: 1,
+                    shot_no: 1,
+                    club: "Driver",
+                    start_dist_yds: 405,
+                    end_dist_yds: 140,
+                    start_lie: "tee",
+                    end_lie: "fairway",
+                    penalty_strokes: 0,
+                    gimme_given: false,
+                    measurement_json: {
+                      carry_yds: 252,
+                      attack_angle_deg: -1.4,
+                      evil_injected: { bad: true },
+                    },
+                  },
+                ],
+              },
+              {
+                external_round_id: "sim-round-001", // duplicate must be skipped
+                course_name: "Indoor Sim Course",
+                shots: [],
+              },
+            ],
+            practice_sessions: [
+              {
+                report_uuid: "aaaaaaaa-1111-4111-8111-111111111111",
+                env_context: "indoor_mat",
+                started_at: "2026-12-29T15:00:00Z",
+                shots: [
+                  {
+                    club_name: "7 Iron",
+                    carry_yds: 162,
+                    low_point_distance_in: -1.3,
+                  },
+                ],
+              },
+            ],
+          },
+        },
+      }),
+    }),
+    config,
+  );
+  const body = await res.json();
+  assert.equal(body.result.isError, false);
+  const out = JSON.parse(body.result.content[0].text);
+  assert.equal(out.rounds_result.rounds_saved, 1);
+  assert.equal(out.rounds_result.shots_saved, 1);
+  assert.equal(out.rounds_result.skipped_duplicates, 1);
+  assert.equal(out.practice_result.sessions_saved, 1);
+  assert.equal(out.practice_result.shots_saved, 1);
+
+  assert.equal(insertedRoundShots.length, 1);
+  const m = insertedRoundShots[0].measurement_json as Record<string, unknown>;
+  assert.equal(m.carry_yds, 252);
+  assert.equal(m.attack_angle_deg, -1.4);
+  assert.equal("evil_injected" in m, false);
+  assert.equal(insertedPracticeShots[0].mat_fat_risk, "mat_forgiven_heavy");
+
+  // 2) Missing source, rounds, and practice_sessions must error cleanly
+  const emptyRes = await handleMcpRequest(
+    new Request(`${SUPABASE_URL}/functions/v1/mcp`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 702,
+        method: "tools/call",
+        params: { name: "ingest_trackman_session", arguments: {} },
+      }),
+    }),
+    config,
+  );
+  assert.equal((await emptyRes.json()).result.isError, true);
+});
+
+test("save_coaching_note(entry_type='youtube_chunks') upserts sanitized transcript chunks directly via MCP and enforces bounds", async () => {
+  const { handleMcpRequest } = await loadProtocolModule();
+  const { jwks, signJwt } = await createEs256TestKeypair();
+  const token = await signJwt({});
+
+  let capturedUrl = "";
+  let capturedRows: Array<Record<string, unknown>> = [];
+  const { fetchImpl } = createMockFetch(jwks, (url, method, _headers, bodyText) => {
+    if (url.includes("/rest/v1/coach_knowledge") && method === "POST") {
+      capturedUrl = url;
+      capturedRows = JSON.parse(bodyText ?? "[]");
+      return new Response(JSON.stringify(capturedRows), {
+        status: 201,
+        headers: { "content-type": "application/json" },
+      });
+    }
+    return undefined;
+  });
+
+  const config = {
+    supabaseUrl: SUPABASE_URL,
+    supabaseAnonKey: SUPABASE_ANON_KEY,
+    webAppBaseUrl: WEB_APP_BASE_URL,
+    fetchImpl,
+  };
+
+  const okRes = await handleMcpRequest(
+    new Request(`${SUPABASE_URL}/functions/v1/mcp`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 703,
+        method: "tools/call",
+        params: {
+          name: "save_coaching_note",
+          arguments: {
+            entry_type: "youtube_chunks",
+            channel_handle: "@ExampleCoach",
+            coach_name: "Example Coach",
+            chunks: [
+              {
+                video_id: "mNTDhyNbZwM",
+                video_title: "<b>Grip Pressure</b>",
+                start_sec: 15,
+                end_sec: 95,
+                chunk_text: "<script>bad()</script>Pinch trail thumb and index finger cleanly.",
+              },
+            ],
+          },
+        },
+      }),
+    }),
+    config,
+  );
+  const okBody = await okRes.json();
+  assert.equal(okBody.result.isError, false);
+  const parsed = JSON.parse(okBody.result.content[0].text);
+  assert.equal(parsed.saved, true);
+  assert.equal(parsed.upserted_count, 1);
+  assert.match(capturedUrl, /on_conflict=/);
+  assert.equal(capturedRows[0].video_id, "mNTDhyNbZwM");
+  assert.equal(capturedRows[0].video_title, "Grip Pressure");
+  assert.equal(capturedRows[0].chunk_text, "Pinch trail thumb and index finger cleanly.");
+
+  // Reject invalid video_id
+  const badRes = await handleMcpRequest(
+    new Request(`${SUPABASE_URL}/functions/v1/mcp`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 704,
+        method: "tools/call",
+        params: {
+          name: "save_coaching_note",
+          arguments: {
+            entry_type: "youtube_chunks",
+            channel_handle: "@ExampleCoach",
+            coach_name: "Example Coach",
+            chunks: [
+              { video_id: "bad-id!", video_title: "Oops", start_sec: 0, end_sec: 10, chunk_text: "Text" },
+            ],
+          },
+        },
+      }),
+    }),
+    config,
+  );
+  assert.equal((await badRes.json()).result.isError, true);
 });

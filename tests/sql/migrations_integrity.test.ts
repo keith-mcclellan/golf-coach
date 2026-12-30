@@ -293,3 +293,64 @@ test("P0-3: supabase/config.toml disables public signup, uses authorization_url_
   assert.match(toml, /\[functions\.batch-import\]\s+verify_jwt\s*=\s*false/);
   assert.match(toml, /\[functions\.keepalive\]\s+verify_jwt\s*=\s*false/);
 });
+
+test("forward migration 20261230000100 unlocks MCP focus_rules_json & owner team_links while strictly preserving non-forgeable cross-user teammate consent", () => {
+  const forwardPath = path.join(
+    REPO_ROOT,
+    "supabase/migrations/20261230000100_unlock_mcp_focus_rules_and_team_links.sql",
+  );
+  const forwardRollbackPath = path.join(
+    REPO_ROOT,
+    "supabase/rollbacks/20261230000100_unlock_mcp_focus_rules_and_team_links_rollback.sql",
+  );
+  const sql = readSql(forwardPath);
+  const rollbackSql = readSql(forwardRollbackPath);
+
+  // 1. Unlocks coaching_arcs.focus_rules_json for authenticated owner (including MCP OAuth JWTs)
+  assert.match(
+    sql,
+    /DROP\s+TRIGGER\s+IF\s+EXISTS\s+trg_coaching_arcs_focus_rules_guard\s+ON\s+public\.coaching_arcs\s*;/i,
+  );
+  const arcPolicies = extractPoliciesForTable(sql, "coaching_arcs");
+  const arcInsert = arcPolicies.find((p) => /\bFOR\s+INSERT\b/i.test(p));
+  const arcDelete = arcPolicies.find((p) => /\bFOR\s+DELETE\b/i.test(p));
+  assert.ok(arcInsert, "Forward migration must recreate coaching_arcs INSERT policy");
+  assert.ok(arcDelete, "Forward migration must recreate coaching_arcs DELETE policy");
+  for (const pol of [arcInsert, arcDelete]) {
+    assert.match(pol, /\bTO\s+authenticated\b/i);
+    assert.match(pol, /user_id\s*=\s*auth\.uid\(\)/i);
+    assert.doesNotMatch(pol, /is_oauth_client_jwt\(\)/i, "coaching_arcs policy must allow authenticated MCP OAuth writes");
+  }
+
+  // 2. Unlocks owner team_links writes while preserving non-forgeable teammate consent invariants
+  const teamPolicies = extractPoliciesForTable(sql, "team_links");
+  const teamInsert = teamPolicies.find((p) => /\bFOR\s+INSERT\b/i.test(p));
+  const teamOwnerUpdate = teamPolicies.find((p) => /\bFOR\s+UPDATE\b/i.test(p) && /owner_user_id\s*=\s*auth\.uid\(\)/i.test(p));
+  const teamDelete = teamPolicies.find((p) => /\bFOR\s+DELETE\b/i.test(p));
+  assert.ok(teamInsert && teamOwnerUpdate && teamDelete, "Forward migration must recreate owner team_links INSERT/UPDATE/DELETE policies");
+  for (const pol of [teamInsert, teamOwnerUpdate, teamDelete]) {
+    assert.match(pol, /\bTO\s+authenticated\b/i);
+    assert.match(pol, /owner_user_id\s*=\s*auth\.uid\(\)/i);
+    assert.doesNotMatch(pol, /is_oauth_client_jwt\(\)/i, "Owner team_links policies must allow authenticated MCP OAuth writes");
+  }
+  assert.match(teamInsert, /teammate_user_id\s+IS\s+NOT\s+NULL\s+AND\s+status\s*=\s*'pending'/i);
+  assert.match(teamOwnerUpdate, /teammate_user_id\s+IS\s+NULL\s+OR\s+status\s+IN\s*\(\s*'pending'\s*,\s*'revoked'\s*\)/i);
+
+  // Trigger must allow owner OAuth writes while STILL forbidding non-teammate or OAuth pending->active consent forging
+  const trigFn = extractFunctionBlock(sql, "enforce_team_links_consent_transition");
+  assert.match(trigFn, /SET\s+search_path\s*=\s*''/i);
+  assert.match(trigFn, /NEW\.teammate_user_id\s+IS\s+NOT\s+NULL\s+AND\s+NEW\.status\s*<>\s*'pending'/i);
+  assert.match(trigFn, /OLD\.teammate_user_id/i);
+  assert.match(trigFn, /public\.is_oauth_client_jwt\(\)/i, "Cross-user teammate consent approval (pending->active) must still block OAuth forging");
+  assert.doesNotMatch(
+    trigFn,
+    /BEGIN\s+IF\s+public\.is_oauth_client_jwt\(\)\s+THEN\s+RAISE\s+EXCEPTION/i,
+    "Must not blanket-block owner OAuth writes at trigger entry",
+  );
+
+  // 3. Rollback cleanly restores previous OAuth locks on coaching_arcs and team_links
+  assert.match(rollbackSql, /CREATE\s+TRIGGER\s+trg_coaching_arcs_focus_rules_guard/i);
+  assert.match(rollbackSql, /team_links_insert_web_only/i);
+  assert.match(rollbackSql, /team_links_update_owner_web_only/i);
+  assert.match(rollbackSql, /team_links_delete_web_only/i);
+});
