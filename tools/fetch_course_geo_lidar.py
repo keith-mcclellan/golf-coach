@@ -239,6 +239,262 @@ def dist_to_poly_edge(x: float, y: float, poly: list[list[float]] | list[tuple[f
     return best
 
 
+def ray_polygon_intersections(
+    origin_xy: tuple[float, float] | list[float],
+    target_xy: tuple[float, float] | list[float],
+    poly_xy: list[tuple[float, float]] | list[list[float]],
+) -> list[tuple[float, list[float]]]:
+    """Compute sorted (distance, [x, y]) intersections of the ray origin->target with a closed polygon."""
+    ox, oy = float(origin_xy[0]), float(origin_xy[1])
+    tx, ty = float(target_xy[0]), float(target_xy[1])
+    dx, dy = tx - ox, ty - oy
+    ray_len = math.hypot(dx, dy)
+    if ray_len < 1e-9 or len(poly_xy) < 3:
+        return []
+    ux, uy = dx / ray_len, dy / ray_len
+    hits: list[tuple[float, list[float]]] = []
+    n = len(poly_xy)
+    for i in range(n):
+        x1, y1 = float(poly_xy[i][0]), float(poly_xy[i][1])
+        x2, y2 = float(poly_xy[(i + 1) % n][0]), float(poly_xy[(i + 1) % n][1])
+        sx, sy = x2 - x1, y2 - y1
+        denom = ux * sy - uy * sx
+        if abs(denom) < 1e-9:
+            continue
+        t = ((x1 - ox) * sy - (y1 - oy) * sx) / denom
+        u = ((x1 - ox) * uy - (y1 - oy) * ux) / denom
+        if t > 1e-6 and -1e-6 <= u <= 1.0 + 1e-6:
+            hits.append((t, [round(ox + ux * t, 2), round(oy + uy * t, 2)]))
+    hits.sort(key=lambda h: h[0])
+    # Deduplicate vertex tangencies within 0.05 units
+    dedup: list[tuple[float, list[float]]] = []
+    for t, pt in hits:
+        if not dedup or abs(t - dedup[-1][0]) > 0.05:
+            dedup.append((t, pt))
+    return dedup
+
+
+def _rdp_simplify(pts: list[tuple[float, float]], eps: float) -> list[tuple[float, float]]:
+    """Ramer-Douglas-Peucker polyline simplification (zero dependencies)."""
+    if len(pts) <= 2 or eps <= 0.0:
+        return pts
+    x1, y1 = pts[0]
+    x2, y2 = pts[-1]
+    dx, dy = x2 - x1, y2 - y1
+    l2 = dx * dx + dy * dy
+    best_d = -1.0
+    best_idx = 0
+    for i in range(1, len(pts) - 1):
+        px, py = pts[i]
+        if l2 < 1e-12:
+            d = math.hypot(px - x1, py - y1)
+        else:
+            t = max(0.0, min(1.0, ((px - x1) * dx + (py - y1) * dy) / l2))
+            d = math.hypot(px - (x1 + t * dx), py - (y1 + t * dy))
+        if d > best_d:
+            best_d = d
+            best_idx = i
+    if best_d > eps:
+        left = _rdp_simplify(pts[: best_idx + 1], eps)
+        right = _rdp_simplify(pts[best_idx:], eps)
+        return left[:-1] + right
+    return [pts[0], pts[-1]]
+
+
+def extract_elevation_contours(
+    grid_vals: list[list[float]],
+    x_coords: list[float],
+    y_coords: list[float],
+    interval: float,
+    *,
+    ref_val: float = 0.0,
+    major_mult: int = 2,
+    min_pts: int = 2,
+    min_arc_len: float = 0.0,
+    rdp_eps: float = 0.25,
+    add_arrows: bool = False,
+    min_arrow_arc: float = 12.0,
+) -> list[dict[str, Any]]:
+    """Extract smooth Marching-Squares elevation contour polylines from a 2D scalar grid.
+
+    Returns list of `{"level": float, "major": bool, "pts": [[x, y], ...], "arrows"?: [[x, y, ux, uy], ...]}`
+    relative to `ref_val`, where `(ux, uy)` is the unit vector pointing strictly DOWNHILL in `(x, y)` space.
+    """
+    n_rows = len(grid_vals)
+    n_cols = len(grid_vals[0]) if n_rows else 0
+    if n_rows < 2 or n_cols < 2 or interval <= 0.0:
+        return []
+
+    rel = [[grid_vals[r][c] - ref_val for c in range(n_cols)] for r in range(n_rows)]
+    flat = [v for row in rel for v in row if v > -9000.0]
+    if not flat:
+        return []
+    v_min, v_max = min(flat), max(flat)
+    k_start = math.ceil(v_min / interval)
+    k_end = math.floor(v_max / interval)
+
+    x0_g, dx_g = x_coords[0], (x_coords[1] - x_coords[0]) or 1.0
+    y0_g, dy_g = y_coords[0], (y_coords[1] - y_coords[0]) or 1.0
+
+    def _sample_rel(px: float, py: float) -> float:
+        cf = (px - x0_g) / dx_g
+        rf = (py - y0_g) / dy_g
+        c0 = max(0, min(n_cols - 2, int(math.floor(cf))))
+        r0 = max(0, min(n_rows - 2, int(math.floor(rf))))
+        fc = max(0.0, min(1.0, cf - c0))
+        fr = max(0.0, min(1.0, rf - r0))
+        return (
+            rel[r0][c0] * (1 - fc) * (1 - fr)
+            + rel[r0][c0 + 1] * fc * (1 - fr)
+            + rel[r0 + 1][c0] * (1 - fc) * fr
+            + rel[r0 + 1][c0 + 1] * fc * fr
+        )
+
+    def _downhill_unit(px: float, py: float) -> tuple[float, float] | None:
+        hx = abs(dx_g) * 0.5
+        hy = abs(dy_g) * 0.5
+        dz_dx = (_sample_rel(px + hx, py) - _sample_rel(px - hx, py)) / (2.0 * hx)
+        dz_dy = (_sample_rel(px, py + hy) - _sample_rel(px, py - hy)) / (2.0 * hy)
+        mag = math.hypot(dz_dx, dz_dy)
+        if mag < 1e-6:
+            return None
+        return (-dz_dx / mag, -dz_dy / mag)
+
+    def _point_at_arc(pts: list[tuple[float, float]], target_s: float) -> tuple[float, float]:
+        acc = 0.0
+        for i in range(len(pts) - 1):
+            x1, y1 = pts[i]
+            x2, y2 = pts[i + 1]
+            seg_l = math.hypot(x2 - x1, y2 - y1)
+            if acc + seg_l >= target_s and seg_l > 1e-9:
+                t = (target_s - acc) / seg_l
+                return (x1 + t * (x2 - x1), y1 + t * (y2 - y1))
+            acc += seg_l
+        return pts[len(pts) // 2]
+
+    ms_table: dict[int, list[tuple[int, int]]] = {
+        1: [(3, 0)], 14: [(3, 0)],
+        2: [(0, 1)], 13: [(0, 1)],
+        3: [(3, 1)], 12: [(3, 1)],
+        4: [(1, 2)], 11: [(1, 2)],
+        6: [(0, 2)],  9: [(0, 2)],
+        7: [(2, 3)],  8: [(2, 3)],
+    }
+
+    def edge_pt(edge: int, x0: float, x1: float, y0: float, y1: float,
+                v00: float, v10: float, v11: float, v01: float, lvl: float) -> tuple[float, float]:
+        if edge == 0:
+            t = (lvl - v00) / ((v10 - v00) or 1e-12)
+            return (x0 + max(0.0, min(1.0, t)) * (x1 - x0), y0)
+        if edge == 1:
+            t = (lvl - v10) / ((v11 - v10) or 1e-12)
+            return (x1, y0 + max(0.0, min(1.0, t)) * (y1 - y0))
+        if edge == 2:
+            t = (lvl - v11) / ((v01 - v11) or 1e-12)
+            return (x1 + max(0.0, min(1.0, t)) * (x0 - x1), y1)
+        t = (lvl - v01) / ((v00 - v01) or 1e-12)
+        return (x0, y1 + max(0.0, min(1.0, t)) * (y0 - y1))
+
+    contours: list[dict[str, Any]] = []
+    for k in range(k_start, k_end + 1):
+        lvl = round(k * interval, 4)
+        # Nudge slightly off exact vertex values to avoid degenerate double-zero edges
+        lvl_q = lvl + 1e-5
+        segs: list[tuple[tuple[float, float], tuple[float, float]]] = []
+        for r in range(n_rows - 1):
+            y0, y1 = y_coords[r], y_coords[r + 1]
+            row0, row1 = rel[r], rel[r + 1]
+            for c in range(n_cols - 1):
+                v00, v10, v11, v01 = row0[c], row0[c + 1], row1[c + 1], row1[c]
+                if min(v00, v10, v11, v01) < -9000.0:
+                    continue
+                code = (
+                    (1 if v00 >= lvl_q else 0)
+                    | (2 if v10 >= lvl_q else 0)
+                    | (4 if v11 >= lvl_q else 0)
+                    | (8 if v01 >= lvl_q else 0)
+                )
+                if code == 0 or code == 15:
+                    continue
+                x0, x1 = x_coords[c], x_coords[c + 1]
+                if code == 5:
+                    pairs = [(3, 2), (0, 1)] if 0.25 * (v00 + v10 + v11 + v01) >= lvl_q else [(3, 0), (1, 2)]
+                elif code == 10:
+                    pairs = [(3, 0), (1, 2)] if 0.25 * (v00 + v10 + v11 + v01) >= lvl_q else [(3, 2), (0, 1)]
+                else:
+                    pairs = ms_table[code]
+                for e1, e2 in pairs:
+                    p1 = edge_pt(e1, x0, x1, y0, y1, v00, v10, v11, v01, lvl_q)
+                    p2 = edge_pt(e2, x0, x1, y0, y1, v00, v10, v11, v01, lvl_q)
+                    if math.hypot(p2[0] - p1[0], p2[1] - p1[1]) > 1e-6:
+                        segs.append((p1, p2))
+
+        if not segs:
+            continue
+
+        # Chain unordered edge segments into continuous polylines
+        def _key(p: tuple[float, float]) -> tuple[int, int]:
+            return (round(p[0] * 1000.0), round(p[1] * 1000.0))
+
+        adj: dict[tuple[int, int], list[int]] = {}
+        for idx, (p1, p2) in enumerate(segs):
+            adj.setdefault(_key(p1), []).append(idx)
+            adj.setdefault(_key(p2), []).append(idx)
+
+        used = [False] * len(segs)
+        is_major = (major_mult > 0) and (k % major_mult == 0)
+
+        for start_idx in range(len(segs)):
+            if used[start_idx]:
+                continue
+            used[start_idx] = True
+            chain = [segs[start_idx][0], segs[start_idx][1]]
+
+            # Extend forward
+            while True:
+                cur_k = _key(chain[-1])
+                nxt = next((i for i in adj.get(cur_k, ()) if not used[i]), None)
+                if nxt is None:
+                    break
+                used[nxt] = True
+                a, b = segs[nxt]
+                chain.append(b if _key(a) == cur_k else a)
+
+            # Extend backward
+            while True:
+                cur_k = _key(chain[0])
+                nxt = next((i for i in adj.get(cur_k, ()) if not used[i]), None)
+                if nxt is None:
+                    break
+                used[nxt] = True
+                a, b = segs[nxt]
+                chain.insert(0, b if _key(a) == cur_k else a)
+
+            simp = _rdp_simplify(chain, rdp_eps)
+            arc_len = sum(
+                math.hypot(simp[i + 1][0] - simp[i][0], simp[i + 1][1] - simp[i][1])
+                for i in range(len(simp) - 1)
+            )
+            if len(simp) >= min_pts and arc_len >= min_arc_len:
+                item: dict[str, Any] = {
+                    "level": lvl,
+                    "major": is_major,
+                    "pts": [[round(px, 2), round(py, 2)] for px, py in simp],
+                }
+                if add_arrows and is_major and arc_len >= min_arrow_arc:
+                    fracs = (0.33, 0.67) if arc_len >= min_arrow_arc * 2.5 else (0.50,)
+                    arrows = []
+                    for fr in fracs:
+                        apx, apy = _point_at_arc(simp, arc_len * fr)
+                        du = _downhill_unit(apx, apy)
+                        if du is not None:
+                            arrows.append([round(apx, 2), round(apy, 2), round(du[0], 3), round(du[1], 3)])
+                    if arrows:
+                        item["arrows"] = arrows
+                contours.append(item)
+    return contours
+
+
 def smooth_grid(grid: list[list[float]]) -> list[list[float]]:
     """Gentle 3x3 Gaussian smoothing to suppress single-pixel LiDAR jitter while preserving real contours."""
     n_rows = len(grid)
@@ -405,6 +661,84 @@ def analyze_green_lidar(
     med_s = sorted(in_slopes)[len(in_slopes) // 2]
     e_rng_ft = (max(in_elevs) - min(in_elevs)) * M2FT
 
+    # Compute Front / Middle / Back safe green targets (with anti-aggression cliff capping!)
+    def _score_cand(cand: dict[str, float]) -> float:
+        cr, cf = cand["r"], cand["f"]
+        sc = 0.0
+        for er, ef, eq in eval_pts:
+            w = math.exp(-0.5 * (((er - cr) / sig_r) ** 2 + ((ef - cf) / sig_f) ** 2))
+            sc += w * eq
+        sc += 0.5 * max(0.0, 5.0 - cand["s"])
+        return sc
+
+    def _lat_label(ry: float, capped: bool = False) -> str:
+        if ry <= -6.0:
+            base = "Left"
+        elif ry <= -2.2:
+            base = "Ctr-L"
+        elif ry < 2.2:
+            base = "Center"
+        elif ry < 6.0:
+            base = "Ctr-R"
+        else:
+            base = "Right"
+        if capped:
+            short_side = {"Left": "L", "Ctr-L": "L", "Center": "Ctr", "Ctr-R": "R", "Right": "R"}[base]
+            return f"Mid-{short_side}!"
+        return base
+
+    f_t1 = min_f + gd / 3.0
+    f_t2 = min_f + 2.0 * gd / 3.0
+    band_edge = min(3.8, min(gw, gd) * 0.16)
+    band_defs = [
+        ("F", lambda c: c["f"] < f_t1),
+        ("M", lambda c: f_t1 <= c["f"] <= f_t2),
+        ("B", lambda c: c["f"] > f_t2),
+    ]
+    fmb_targets: dict[str, dict[str, Any]] = {}
+    for bk, pred in band_defs:
+        band_safe = [c for c in cells if pred(c) and c["ed"] >= band_edge and c["s"] <= 5.5]
+        if band_safe:
+            b_best = max(band_safe, key=_score_cand)
+            capped = False
+            # Anti-aggression guard: if back/front third best cell still has severe surround cliff (<=-5.5ft)
+            # AND a steep local slope (>4.5%), pull cleanly back toward safe middle shelf
+            if bk == "B" and drops_ft["long"] <= -6.0 and b_best["s"] > 4.5:
+                capped = True
+                mid_safe = [c for c in cells if c["f"] <= f_t2 and c["ed"] >= band_edge and c["s"] <= 5.0] or cands
+                b_best = max(mid_safe, key=_score_cand)
+            elif bk == "F" and drops_ft["short"] <= -6.0 and b_best["s"] > 4.5:
+                capped = True
+                mid_safe = [c for c in cells if c["f"] >= f_t1 and c["ed"] >= band_edge and c["s"] <= 5.0] or cands
+                b_best = max(mid_safe, key=_score_cand)
+            fmb_targets[bk] = {
+                "rf": [round(b_best["r"], 1), round(b_best["f"], 1)],
+                "lbl": _lat_label(b_best["r"], capped=capped),
+                "capped": capped,
+            }
+        else:
+            # Entire third is >5.5% red cliff or too narrow -> CAP safely to overall inner shelf!
+            fmb_targets[bk] = {
+                "rf": [round(best_r, 1), round(best_f, 1)],
+                "lbl": _lat_label(best_r, capped=True),
+                "capped": True,
+            }
+
+    # Real 2-foot surround topographic contours with downhill direction arrows across the Green Zoom frame!
+    view_half_r = max(27.0, gw * 0.5 + 12.0)
+    view_half_f = max(29.0, gd * 0.5 + 14.0)
+    max_span_y = half_m_ground * M2Y * 0.94
+    c_hr = min(view_half_r, max_span_y)
+    c_hf = min(view_half_f, max_span_y)
+    c_step = 2.0  # 2-yard sampling spacing -> silky smooth 2ft surround contours
+    cr_vals = [-c_hr + i * c_step for i in range(int(2.0 * c_hr / c_step) + 1)]
+    cf_vals = [-c_hf + j * c_step for j in range(int(2.0 * c_hf / c_step) + 1)]
+    surround_ft = [[(elev_rf(ry, fy) - z_ctr) * M2FT for ry in cr_vals] for fy in cf_vals]
+    surround_contours = extract_elevation_contours(
+        surround_ft, cr_vals, cf_vals, interval=2.0, ref_val=0.0, major_mult=2,
+        min_pts=2, min_arc_len=4.0, rdp_eps=0.35, add_arrows=True, min_arrow_arc=8.0,
+    )
+
     return {
         "green_width_y": round(gw, 1),
         "green_depth_y": round(gd, 1),
@@ -413,8 +747,10 @@ def analyze_green_lidar(
         "median_slope_pct": round(med_s, 2),
         "drops_ft": drops_ft,
         "opt_rf_yds": [round(best_r, 1), round(best_f, 1)],
+        "fmb_targets": fmb_targets,
         "step_y": step_y,
         "cells": cells,
+        "surround_contours": surround_contours,
     }
 
 
@@ -571,6 +907,103 @@ def fetch_course_tiles(geo: dict[str, Any], tiles_dir: Path) -> int:
             out_p.write_bytes(resp.read())
         downloaded += 1
     return downloaded
+
+
+def fetch_highres_imagery(
+    course_geo: dict[str, Any],
+    image_server_url: str,
+    out_dir: Path,
+    *,
+    hole_size: int = 840,
+    green_size: int = 440,
+    compression_quality: int = 76,
+    source_name: str = "County High-Res Orthoimagery",
+) -> dict[str, Any]:
+    """Download single rotated-ready JPEG plates per hole & green from an ArcGIS ImageServer.
+
+    Produces a compact `manifest.json` + `hole_XX_bg.jpg` + `green_XX_bg.jpg` with far sharper detail
+    and smaller PDF size than multi-tile z=18/z=19 stitches. Gracefully resumable across holes.
+    """
+    out_dir.mkdir(parents=True, exist_ok=True)
+    manifest_p = out_dir / "manifest.json"
+    manifest: dict[str, Any] = (
+        json.loads(manifest_p.read_text())
+        if manifest_p.exists()
+        else {"source": source_name, "image_server_url": image_server_url, "holes": {}}
+    )
+    base_url = image_server_url.rstrip("/")
+    if not base_url.endswith("/exportImage"):
+        base_url = base_url + "/exportImage"
+
+    for hn in sorted(int(k) for k in course_geo["holes"].keys()):
+        hk = str(hn)
+        h = course_geo["holes"][hk]
+        tlat, tlon = h["tee_latlon"]
+        glat, glon = h["gc_latlon"]
+        clat, clon = 0.5 * (tlat + glat), 0.5 * (tlon + glon)
+        cos_l = max(0.2, math.cos(math.radians(clat)))
+
+        hole_yds = max(140.0, float(h.get("straight_yds") or h.get("card_yds") or 360.0))
+        # Bounding square in EPSG:3857 wide enough for any rotation angle of (draw_w x draw_h)
+        view_h_m = (hole_yds + 74.0) * Y2M
+        view_w_m = view_h_m * (246.0 / 350.0)
+        hole_half_3857 = 0.5 * math.hypot(view_w_m, view_h_m) * 1.06 / cos_l
+        cx3857, cy3857 = latlon_to_3857(clat, clon)
+        h_bbox = [
+            round(cx3857 - hole_half_3857, 2),
+            round(cy3857 - hole_half_3857, 2),
+            round(cx3857 + hole_half_3857, 2),
+            round(cy3857 + hole_half_3857, 2),
+        ]
+
+        gw = float(h.get("green_width_y") or 28.0)
+        gd = float(h.get("green_depth_y") or 30.0)
+        g_span_m = max(56.0, max(gw, gd) + 26.0) * Y2M
+        g_half_3857 = 0.5 * math.hypot(g_span_m, g_span_m * (132.0 / 128.0)) * 1.08 / cos_l
+        gx3857, gy3857 = latlon_to_3857(glat, glon)
+        g_bbox = [
+            round(gx3857 - g_half_3857, 2),
+            round(gy3857 - g_half_3857, 2),
+            round(gx3857 + g_half_3857, 2),
+            round(gy3857 + g_half_3857, 2),
+        ]
+
+        h_name = f"hole_{hn:02d}_bg.jpg"
+        g_name = f"green_{hn:02d}_bg.jpg"
+        for fname, bbox, sz in ((h_name, h_bbox, hole_size), (g_name, g_bbox, green_size)):
+            dst = out_dir / fname
+            if dst.exists() and dst.stat().st_size > 2000:
+                continue
+            qurl = (
+                f"{base_url}?bbox={bbox[0]},{bbox[1]},{bbox[2]},{bbox[3]}"
+                f"&bboxSR=3857&imageSR=3857&size={sz},{sz}&format=jpg"
+                f"&compressionQuality={compression_quality}&f=image"
+            )
+            last_err: Exception | None = None
+            for attempt in range(3):
+                try:
+                    req = urllib.request.Request(qurl, headers={"User-Agent": "golf-coach-yardage-book/1.0"})
+                    with urllib.request.urlopen(req, timeout=30) as resp:
+                        raw = resp.read()
+                    if len(raw) < 1500 or not raw.startswith(b"\xff\xd8"):
+                        raise ValueError(f"Non-JPEG response ({len(raw)} bytes)")
+                    dst.write_bytes(raw)
+                    last_err = None
+                    break
+                except Exception as exc:  # noqa: BLE001
+                    last_err = exc
+                    time.sleep(1.5 * (attempt + 1))
+            if last_err is not None:
+                raise last_err
+
+        manifest["holes"][hk] = {
+            "hole_img": h_name,
+            "hole_bbox_3857": h_bbox,
+            "green_img": g_name,
+            "green_bbox_3857": g_bbox,
+        }
+        manifest_p.write_text(json.dumps(manifest, indent=2))
+    return manifest
 
 
 def fetch_course_lidar(geo: dict[str, Any], out_path: Path, half_m_ground: float = 38.0, size: int = 76) -> dict[str, Any]:
@@ -755,6 +1188,15 @@ def main(argv: list[str] | None = None) -> int:
     p_ft.add_argument("--course-geo", required=True, type=Path)
     p_ft.add_argument("--tiles-dir", required=True, type=Path)
 
+    p_hr = sub.add_parser("fetch-highres", help="Download compact single-plate high-res ortho JPEGs from a county/state ArcGIS ImageServer.")
+    p_hr.add_argument("--course-geo", required=True, type=Path)
+    p_hr.add_argument("--image-server-url", required=True, type=str)
+    p_hr.add_argument("--out-dir", required=True, type=Path)
+    p_hr.add_argument("--hole-size", type=int, default=840)
+    p_hr.add_argument("--green-size", type=int, default=440)
+    p_hr.add_argument("--quality", type=int, default=76)
+    p_hr.add_argument("--source-name", type=str, default="County High-Res Orthoimagery")
+
     p_fl = sub.add_parser("fetch-lidar", help="Download 1m USGS 3DEP Airborne LiDAR DEMs for all 18 greens.")
     p_fl.add_argument("--course-geo", required=True, type=Path)
     p_fl.add_argument("--out", required=True, type=Path)
@@ -791,6 +1233,21 @@ def main(argv: list[str] | None = None) -> int:
         geo = json.loads(args.course_geo.read_text())
         n = fetch_course_tiles(geo, args.tiles_dir)
         print(f"Fetched {n} new aerial tiles into {args.tiles_dir}")
+        return 0
+
+    if args.cmd == "fetch-highres":
+        geo = json.loads(args.course_geo.read_text())
+        man = fetch_highres_imagery(
+            geo,
+            args.image_server_url,
+            args.out_dir,
+            hole_size=args.hole_size,
+            green_size=args.green_size,
+            compression_quality=args.quality,
+            source_name=args.source_name,
+        )
+        total_kb = sum(p.stat().st_size for p in args.out_dir.glob("*.jpg")) / 1024.0
+        print(f"Fetched high-res ortho plates for {len(man['holes'])} holes into {args.out_dir} ({total_kb:.0f} KB total)")
         return 0
 
     if args.cmd == "fetch-lidar":

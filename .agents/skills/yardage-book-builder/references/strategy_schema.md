@@ -115,16 +115,22 @@ Validated strictly by `validate_strategy_config()` before HTML/PDF rendering.
 | `tee_setup` | `"LEFT" \| "CENTER" \| "RIGHT"` | Yes | Tee box setup side (always trouble/OB side to angle away). |
 | `tee_badge` | `string` | Yes | Map pill on tee flight path (e.g. `"Dr 248y -> LCtr"`). |
 | `app_label` | `string` | Yes | Map pill on approach arrow (e.g. `"137y -> 9i"`). |
-| `tee_xy`, `aim_xy`, `land_xy`, `green_xy`, `dead_xy` | `[x_pct, y_pct]` | Yes | Percentage coordinates (`0..100`) on the main hole diagram/corridor image. |
+| `tee_xy`, `aim_xy`, `land_xy`, `green_xy` | `[x_pct, y_pct]` | Yes | Percentage coordinates (`0..100`) on the main hole diagram/corridor image. (`dead_xy` is optional and legacy — dead zones are represented by full-hole hazard edge polygons instead of a red `X` circle.) |
 | `green_target_rf` | `[right_y, forward_y]` | Yes | Target dot inside the 1m LiDAR green zoom frame (yards from green center). |
 | `green_target_label` | `string` | Yes | Short purple pill label on LiDAR green zoom (e.g. `"CENTER SHELF"`). |
 | `green_elev` | `string` | Yes | Header elevation cue on green zoom (e.g. `"Uphill +5y"`). |
 | `dead_arrows` | `list[[side, label]]` | No | Up to 2 red danger runoff arrows (`side`: `"short"\|"long"\|"left"\|"right"\|"short-left"\|"back-left"`). |
-| `zones` | `list[[style, pts, tag, tag_xy, side]]` | No | Translucent miss/hazard zones (`style`: `"yellow"\|"orange"\|"cap8"\|"hotps"\|"water"\|"red"`; `pts`: list of `[x_pct, y_pct]`; `side`: `"L"\|"R"\|"C"`). |
+| `zones` | `list[[style, pts, tag, tag_xy, side]]` | No | Translucent contoured miss/hazard polygons (`style`: `"yellow"\|"rough"\|"waste"\|"orange"\|"cap8"\|"hotps"\|"water"\|"red"`; `pts`: list of `[x_pct, y_pct]` OR `{"outer": [...], "holes": [[...]]}` for `evenodd` rough corridors around fairways; `side`: `"L"\|"R"\|"C"`). |
+| `green_outline_poly` | `list[[x_pct, y_pct]]` | No | Optional main-map putting-green boundary polygon in `%` coordinates (overrides aerial default when provided; aerial-imagery books automatically project `osm_green_local` as a crisp white putting-surface outline). |
+| `fairway_outline_polys` | `list[list[[x_pct, y_pct]]]` | No | Optional manicured fairway boundary polygon(s) in `%` coordinates rendered as a crisp dashed hairline on aerial maps (essential on dormant winter grass). |
 | `tee_marker` / `alt_tee_xy` / `alt_tee_marker` | `str`, `[x, y]`, `str` | No | Optional multi-tee markers (e.g., `"B"` / `"W"`) + `tee_marker_bg/fg/bd` and `alt_tee_bg/fg/bd` to plot two physical tee pads on the same map. |
-| `ob` | `[side, x_pct, y1_pct, y2_pct, label]` | No | Verified OB boundary line (`side`: `"L"\|"R"`, e.g. `["L", 16, 14, 88, "OB LEFT (ROAD)"]`). |
+| `ob` | `[side, x_pct, y1, y2, lbl]` or `[side, [[x, y], ...], lbl]` | No | Verified OB boundary line (`side`: `"L"\|"R"`). Supports either vertical 5-tuple or exact GPS polyline 3-tuple hugging angled roads, property lines, and utility fences. |
 | `ob_badge_y` | `number` | No | Optional vertical pixel placement for OB top badge (default `26.5`). |
 | `hazard_numbers` | `list[[kind, label, value]]` | No | Optional Tour-caddie Carry / Run-Out / Cover / Width cover strip shown right beneath the hole map (`kind`: `"carry"\|"runout"\|"cover"\|"width"`, e.g. `[["carry", "Pond", "155y"], ["runout", "R Sand", "248y"], ["width", "FW @245", "34y"]]`). |
+| `carry_callouts` | `list[object]` | No | Optional on-map sightline carry/run-out callouts (`{"pt_xy": [x, y], "from_xy"?: [x, y], "label": str, "side": "L"\|"R", "kind": "carry"\|"runout"\|"cover", "pill_y_pct"?: number}`) anchored to the map margin edge with frosted translucency and exact shoreline/bunker lip dots. |
+| `topo_contours` | `list[object]` | No | Optional main-map LiDAR topographic elevation contours (`{"level": float, "major": bool, "pts": [[x_pct, y_pct], ...], "arrows"?: [[x, y, ux, uy], ...]}`) rendered subtly beneath hazard zones with downhill slope arrows. |
+| `green_fmb_targets` | `{"F": {...}, "M": {...}, "B": {...}}` | No | Optional override for the auto-computed Front / Middle / Back safe green targets (`{"rf": [r, f], "lbl": str, "capped": bool}`) plotted on the Green Zoom (`F`/`M`/`B` dots) and listed in the Front/Mid/Back depth strip. |
+| `tee_badge_side` / `tee_badge_y_pct` | `"L"\|"R"\|"C", number` | No | Optional Par 3 club pill edge alignment (`"L"` or `"R"` pushes the translucent pill to the open margin with a leader line so it never covers hazards). |
 | `green_fmb` | `{"front"?, "mid"?, "back"?, "note"?}` | No | Optional override for the auto-computed Front / Mid / Back green depth strip below the LiDAR green zoom (useful for multi-tee Par 3s, e.g. `{"front": "W110/B130", "mid": "W126/B146", "back": "W143/B163"}`). |
 | `cut135_y` | `number` | No | Optional `y_pct` line marking the 135y Yellow/Orange rough/scrub transition. |
 | `suppress_yard_ticks` | `bool` | No | Set `true` on sharp doglegs where straight-line distance ticks would mislead. |
