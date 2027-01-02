@@ -40,6 +40,14 @@ from fetch_course_geo_lidar import (
 
 VALID_MODES = {"ATTACK", "SELECTIVE", "MANAGE"}
 VALID_SETUPS = {"LEFT", "CENTER", "RIGHT"}
+VALID_HAZARD_KINDS = {"carry", "runout", "cover", "width"}
+
+HAZARD_KIND_META = {
+    "carry":  ("CARRY",  "tc-carry"),
+    "runout": ("RUNOUT", "tc-runout"),
+    "cover":  ("COVER",  "tc-cover"),
+    "width":  ("WIDTH",  "tc-width"),
+}
 
 # Cryptic abbreviations explicitly forbidden in plain-English mobile yardage books
 BANNED_SHORTHAND_PATTERNS = [
@@ -98,11 +106,74 @@ def validate_strategy_config(strategy: dict[str, Any], *, strict_plain_english: 
                     text_fields.append((f"zones[{idx}].tag", str(zone[2])))
             if sp.get("ob") and isinstance(sp["ob"], (list, tuple)) and len(sp["ob"]) >= 5:
                 text_fields.append(("ob.label", str(sp["ob"][4])))
+            for hidx, hitem in enumerate(sp.get("hazard_numbers", [])):
+                if isinstance(hitem, (list, tuple)) and len(hitem) == 3:
+                    text_fields.append((f"hazard_numbers[{hidx}].label", str(hitem[1])))
+                    text_fields.append((f"hazard_numbers[{hidx}].value", str(hitem[2])))
             for nf, txt in text_fields:
                 for rx, msg in BANNED_SHORTHAND_PATTERNS:
                     if rx.search(txt):
                         errors.append(f"Hole #{hn}.{nf}: banned shorthand found -> {msg}")
+        if "hazard_numbers" in sp:
+            hnums = sp["hazard_numbers"]
+            if not isinstance(hnums, (list, tuple)):
+                errors.append(f"Hole #{hn}: 'hazard_numbers' must be a list of [kind, label, value] triples")
+            else:
+                for hidx, hitem in enumerate(hnums):
+                    if not isinstance(hitem, (list, tuple)) or len(hitem) != 3:
+                        errors.append(f"Hole #{hn}.hazard_numbers[{hidx}]: must be a 3-element [kind, label, value] triple")
+                        continue
+                    hkind, hlbl, hval = hitem
+                    if hkind not in VALID_HAZARD_KINDS:
+                        errors.append(
+                            f"Hole #{hn}.hazard_numbers[{hidx}]: invalid kind {hkind!r} (expected {sorted(VALID_HAZARD_KINDS)})"
+                        )
+                    if not str(hlbl).strip() or not str(hval).strip():
+                        errors.append(f"Hole #{hn}.hazard_numbers[{hidx}]: label and value must be non-empty")
     return errors
+
+
+def compute_green_fmb(hgeo: dict[str, Any], spec: dict[str, Any]) -> dict[str, Any]:
+    """Compute Tour-style Front / Mid / Back green depth readouts & target 'ON' yardage."""
+    poly = hgeo.get("osm_green_local") or []
+    gd_fallback = float(hgeo.get("green_depth_y") or 30.0)
+    if poly:
+        front_rel = round(min(float(p[1]) for p in poly))
+        back_rel = round(max(float(p[1]) for p in poly))
+    else:
+        front_rel = -round(gd_fallback * 0.5)
+        back_rel = round(gd_fallback * 0.5)
+    depth_y = max(1, back_rel - front_rel)
+    target_f = float(spec["green_target_rf"][1])
+    target_on_y = max(1, min(depth_y - 1, round(target_f - front_rel)))
+
+    par = int(hgeo.get("par", 4))
+    card_yds = float(spec.get("card_yds") or hgeo.get("card_yds") or 0.0)
+    if par == 3 and card_yds > 0:
+        front_txt = f"{round(card_yds + front_rel)}y"
+        mid_txt = f"{round(card_yds)}y"
+        back_txt = f"{round(card_yds + back_rel)}y"
+    else:
+        front_txt = f"{front_rel:+d}y"
+        mid_txt = "0"
+        back_txt = f"{back_rel:+d}y"
+
+    res: dict[str, Any] = {
+        "front": front_txt,
+        "mid": mid_txt,
+        "back": back_txt,
+        "depth_y": depth_y,
+        "front_rel_y": front_rel,
+        "back_rel_y": back_rel,
+        "target_on_y": target_on_y,
+        "note": f"{depth_y}y DEEP · SAFE +{target_on_y}y ON",
+    }
+    override = spec.get("green_fmb")
+    if isinstance(override, dict):
+        for k in ("front", "mid", "back", "note"):
+            if override.get(k):
+                res[k] = str(override[k])
+    return res
 
 
 def _build_aerial_hole_bg(
@@ -441,7 +512,7 @@ def build_hole_svgs(
     gy_per_px = yds_per_merc_px(g_lat, zg)
     g_mx19, g_my19 = latlon_to_merc_px(g_lat, g_lon, zg)
 
-    GW, GH = 128.0, 148.0
+    GW, GH = 128.0, 132.0
     view_w_y = max(54.0, gw + 22.0)
     g_scale_y = GW / view_w_y
     g_svg_from_merc = g_scale_y * gy_per_px
@@ -457,6 +528,18 @@ def build_hole_svgs(
         )
 
     g_poly_pts = " ".join(f"{GW * 0.5 + pr * g_scale_y:.1f},{GH * 0.5 - pf * g_scale_y:.1f}" for pr, pf in hgeo["osm_green_local"])
+
+    # Subtle Front / Mid / Back 1/3 depth lines clipped strictly inside the green surface
+    poly_fs = [float(pf) for _, pf in hgeo["osm_green_local"]] if hgeo.get("osm_green_local") else [-gd * 0.5, gd * 0.5]
+    f_min_g, f_max_g = min(poly_fs), max(poly_fs)
+    f_t1 = f_min_g + (f_max_g - f_min_g) / 3.0
+    f_t2 = f_min_g + 2.0 * (f_max_g - f_min_g) / 3.0
+    y_t1 = GH * 0.5 - f_t1 * g_scale_y
+    y_t2 = GH * 0.5 - f_t2 * g_scale_y
+    green_thirds_svg = (
+        f'      <line class="green-third-line" x1="0" y1="{y_t1:.1f}" x2="{GW:.1f}" y2="{y_t1:.1f}" stroke="rgba(255,255,255,0.52)" stroke-width="0.75" stroke-dasharray="2.5,2" />\n'
+        f'      <line class="green-third-line" x1="0" y1="{y_t2:.1f}" x2="{GW:.1f}" y2="{y_t2:.1f}" stroke="rgba(255,255,255,0.52)" stroke-width="0.75" stroke-dasharray="2.5,2" />'
+    )
 
     step = float(glidar.get("step_y", 1.5))
     csz = step * g_scale_y + 0.45
@@ -572,6 +655,7 @@ def build_hole_svgs(
     </g>
     <g clip-path="url(#clipPoly_{hn})">
 {chr(10).join(lidar_rects)}
+{green_thirds_svg}
 {chr(10).join(lidar_arrows)}
     </g>
     <polygon points="{g_poly_pts}" fill="none" stroke="#FFFFFF" stroke-width="1.25" />
@@ -677,6 +761,35 @@ def render_yardage_book_html(
         star_hdr = " <span class='yb-star'>&#9733;</span>" if spec.get("stroke_hole") else ""
         tee_lbl = html_lib.escape(spec.get("tee_lbl", "TEE SHOT"))
         app_lbl = html_lib.escape(spec.get("app_lbl", "APPROACH"))
+
+        # Tour Carry / Run-Out / Width Cover Bar (optional per-hole)
+        cover_bar_html = ""
+        hnums = spec.get("hazard_numbers") or []
+        if hnums:
+            items_html = []
+            for hkind, hlbl, hval in hnums:
+                k_txt, k_cls = HAZARD_KIND_META[hkind]
+                items_html.append(
+                    f'<span class="tc-item"><span class="tc-k {k_cls}">{k_txt}</span>'
+                    f'<span class="tc-l">{html_lib.escape(str(hlbl))}</span>'
+                    f'<span class="tc-v">{html_lib.escape(str(hval))}</span></span>'
+                )
+            cover_bar_html = f'    <div class="tour-cover-bar">{"".join(items_html)}</div>\n'
+
+        # Tour Front / Mid / Back Green Depth Strip (auto-computed on every hole!)
+        fmb = compute_green_fmb(hgeo, spec)
+        fmb_cls = "fmb-v fmb-v-sm" if max(len(fmb["front"]), len(fmb["mid"]), len(fmb["back"])) > 6 else "fmb-v"
+        fmb_html = (
+            f'        <div class="green-fmb-bar">\n'
+            f'          <div class="fmb-grid">\n'
+            f'            <div class="fmb-cell"><span class="fmb-k">FRONT</span><span class="{fmb_cls}">{html_lib.escape(fmb["front"])}</span></div>\n'
+            f'            <div class="fmb-cell fmb-mid"><span class="fmb-k">MID</span><span class="{fmb_cls}">{html_lib.escape(fmb["mid"])}</span></div>\n'
+            f'            <div class="fmb-cell"><span class="fmb-k">BACK</span><span class="{fmb_cls}">{html_lib.escape(fmb["back"])}</span></div>\n'
+            f'          </div>\n'
+            f'          <div class="fmb-note">{html_lib.escape(fmb["note"])}</div>\n'
+            f'        </div>'
+        )
+
         hole_pages.append(f"""
 <div class="phone-page">
   <div class="yb-hole">
@@ -693,9 +806,10 @@ def render_yardage_book_html(
     <div class="yb-map-wrap">
 {main_svg}
     </div>
-    <div class="yb-bottom">
+{cover_bar_html}    <div class="yb-bottom">
       <div class="yb-green-col">
 {green_svg}
+{fmb_html}
       </div>
       <div class="yb-notes-col">
         <div class="yb-note">
@@ -814,8 +928,8 @@ def render_yardage_book_html(
   .b-attack {{ background: #1E7E4A; color: #FFFFFF; }}
   .b-selective {{ background: #D49B1A; color: #FFFFFF; }}
   .b-manage {{ background: #B83227; color: #FFFFFF; }}
-  .yb-hole {{ border: 1px solid #C6D3CC; border-radius: 6px; padding: 4.5px; background: #FCFDFC; display: flex; flex-direction: column; gap: 4.2px; }}
-  .yb-hdr {{ background: #163A2B; color: #FFFFFF; border-radius: 4.5px; padding: 4.5px 6.5px; display: flex; justify-content: space-between; align-items: center; gap: 4px; border-bottom: 2px solid #C8A24A; }}
+  .yb-hole {{ border: 1px solid #C6D3CC; border-radius: 6px; padding: 3.5px 4.5px; background: #FCFDFC; display: flex; flex-direction: column; gap: 3.0px; }}
+  .yb-hdr {{ background: #163A2B; color: #FFFFFF; border-radius: 4.5px; padding: 3.8px 6.5px; display: flex; justify-content: space-between; align-items: center; gap: 4px; border-bottom: 2px solid #C8A24A; }}
   .yb-hdr-left {{ display: flex; align-items: baseline; gap: 4.5px; }}
   .yb-hdr-right {{ display: flex; align-items: center; gap: 3.5px; }}
   .yb-num {{ font-size: 13px; font-weight: 900; color: #F6C945; letter-spacing: -0.3px; }}
@@ -829,12 +943,30 @@ def render_yardage_book_html(
   .star-h {{ color: #B45309; font-size: 6.5px; margin-left: 1px; font-weight: 900; }}
   .yb-map-wrap {{ width: 100%; line-height: 0; }}
   .hole-map-svg {{ width: 100%; height: auto; display: block; border-radius: 4px; }}
+  .tour-cover-bar {{ background: #122B20; border: 1px solid #C8A24A; border-radius: 3.5px; padding: 2.3px 4.5px; display: flex; justify-content: space-between; align-items: center; gap: 3px; flex-wrap: nowrap; }}
+  .tc-item {{ display: inline-flex; align-items: center; gap: 2.2px; font-size: 6.25px; line-height: 1.1; white-space: nowrap; }}
+  .tc-k {{ font-size: 5.3px; font-weight: 900; padding: 0.7px 2.8px; border-radius: 2px; letter-spacing: 0.25px; color: #FFFFFF; }}
+  .tc-carry {{ background: #1D4ED8; }}
+  .tc-runout {{ background: #B91C1C; }}
+  .tc-cover {{ background: #047857; }}
+  .tc-width {{ background: #92400E; }}
+  .tc-l {{ color: #D7E7DE; font-weight: 600; }}
+  .tc-v {{ color: #FEF08A; font-weight: 900; }}
   .yb-bottom {{ display: grid; grid-template-columns: 126px 1fr; gap: 5px; align-items: stretch; }}
-  .yb-green-col {{ line-height: 0; }}
+  .yb-green-col {{ display: flex; flex-direction: column; gap: 2.2px; line-height: 0; }}
   .green-inset-svg {{ width: 100%; height: auto; display: block; border-radius: 4px; }}
-  .yb-notes-col {{ display: flex; flex-direction: column; justify-content: space-between; gap: 3px; }}
-  .yb-note {{ background: #F4F8F6; border: 1px solid #D9E4DE; border-radius: 3.5px; padding: 3.1px 4.8px; font-size: 7.2px; line-height: 1.23; }}
-  .yb-note p {{ margin: 1.2px 0 0 0; }}
+  .green-fmb-bar {{ border: 1px solid #163A2B; border-radius: 3.5px; overflow: hidden; background: #F4F8F6; line-height: 1.1; }}
+  .fmb-grid {{ display: grid; grid-template-columns: repeat(3, 1fr); border-bottom: 1px solid #CFDAD4; }}
+  .fmb-cell {{ text-align: center; padding: 1.6px 0.5px; border-right: 1px solid #CFDAD4; }}
+  .fmb-cell:last-child {{ border-right: none; }}
+  .fmb-mid {{ background: #E6F2EC; }}
+  .fmb-k {{ display: block; font-size: 5.0px; font-weight: 800; color: #53635C; letter-spacing: 0.25px; }}
+  .fmb-v {{ display: block; font-size: 6.4px; font-weight: 900; color: #122B20; white-space: nowrap; }}
+  .fmb-v-sm {{ font-size: 5.4px; letter-spacing: -0.2px; }}
+  .fmb-note {{ background: #163A2B; color: #F2D98B; text-align: center; font-size: 5.3px; font-weight: 800; padding: 1.4px 2px; letter-spacing: 0.15px; white-space: nowrap; }}
+  .yb-notes-col {{ display: flex; flex-direction: column; justify-content: space-between; gap: 2.5px; }}
+  .yb-note {{ background: #F4F8F6; border: 1px solid #D9E4DE; border-radius: 3.5px; padding: 2.6px 4.5px; font-size: 7.05px; line-height: 1.19; }}
+  .yb-note p {{ margin: 1.0px 0 0 0; }}
   .yb-note-dead {{ background: #FEF3F2; border-color: #F5C6C2; color: #6B1F19; }}
   .note-hdr-row {{ display: flex; justify-content: space-between; align-items: center; gap: 4px; }}
   .setup-pill {{ display: inline-block; background: #581C87; color: #FFFFFF; font-size: 5.9px; font-weight: 900; padding: 0.6px 4px; border-radius: 2.2px; }}
@@ -842,7 +974,7 @@ def render_yardage_book_html(
   .lbl-tee {{ background: #163A2B; color: #F6C945; }}
   .lbl-app {{ background: #1E7E4A; color: #FFFFFF; }}
   .lbl-dead {{ background: #B83227; color: #FFFFFF; }}
-  .miss-strip {{ background: #FFFDF5; border: 1.2px solid #E5B84B; border-left: 3.5px solid #EA580C; border-radius: 4px; padding: 3.8px 5.5px; font-size: 7.15px; line-height: 1.26; }}
+  .miss-strip {{ background: #FFFDF5; border: 1.2px solid #E5B84B; border-left: 3.5px solid #EA580C; border-radius: 4px; padding: 3.0px 5.0px; font-size: 7.0px; line-height: 1.21; }}
   .miss-strip-hdr {{ display: inline-block; background: #EA580C; color: #FFFFFF; font-size: 6.0px; font-weight: 900; padding: 0.8px 4px; border-radius: 2px; margin-right: 4px; vertical-align: middle; }}
   .miss-strip-body {{ color: #1F2937; }}
   .mc-y {{ color: #854D0E; font-weight: 800; }}
@@ -850,7 +982,7 @@ def render_yardage_book_html(
   .mc-h {{ color: #047857; font-weight: 800; }}
   .mc-b {{ color: #1D4ED8; font-weight: 800; }}
   .mc-r {{ color: #B91C1C; font-weight: 800; }}
-  .page-footer {{ margin-top: 3.5px; padding-top: 2.8px; border-top: 1px solid #E0E6E3; font-size: 6.6px; color: #6B7A73; display: flex; justify-content: space-between; }}
+  .page-footer {{ margin-top: 2.4px; padding-top: 2.0px; border-top: 1px solid #E0E6E3; font-size: 6.5px; color: #6B7A73; display: flex; justify-content: space-between; }}
 </style>
 </head>
 <body>

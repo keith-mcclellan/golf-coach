@@ -124,6 +124,8 @@ Validated strictly by `validate_strategy_config()` before HTML/PDF rendering.
 | `tee_marker` / `alt_tee_xy` / `alt_tee_marker` | `str`, `[x, y]`, `str` | No | Optional multi-tee markers (e.g., `"B"` / `"W"`) + `tee_marker_bg/fg/bd` and `alt_tee_bg/fg/bd` to plot two physical tee pads on the same map. |
 | `ob` | `[side, x_pct, y1_pct, y2_pct, label]` | No | Verified OB boundary line (`side`: `"L"\|"R"`, e.g. `["L", 16, 14, 88, "OB LEFT (ROAD)"]`). |
 | `ob_badge_y` | `number` | No | Optional vertical pixel placement for OB top badge (default `26.5`). |
+| `hazard_numbers` | `list[[kind, label, value]]` | No | Optional Tour-caddie Carry / Run-Out / Cover / Width cover strip shown right beneath the hole map (`kind`: `"carry"\|"runout"\|"cover"\|"width"`, e.g. `[["carry", "Pond", "155y"], ["runout", "R Sand", "248y"], ["width", "FW @245", "34y"]]`). |
+| `green_fmb` | `{"front"?, "mid"?, "back"?, "note"?}` | No | Optional override for the auto-computed Front / Mid / Back green depth strip below the LiDAR green zoom (useful for multi-tee Par 3s, e.g. `{"front": "W110/B130", "mid": "W126/B146", "back": "W143/B163"}`). |
 | `cut135_y` | `number` | No | Optional `y_pct` line marking the 135y Yellow/Orange rough/scrub transition. |
 | `suppress_yard_ticks` | `bool` | No | Set `true` on sharp doglegs where straight-line distance ticks would mislead. |
 | `bail_from_xy`, `bail_xy`, `bail_label` | `[x, y], [x, y], str` | No | Optional orange off-fairway recovery arrow (strictly from a miss zone, never clean fairway). |

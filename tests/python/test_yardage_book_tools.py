@@ -595,6 +595,73 @@ class TestYardageBookValidationAndRenderer(unittest.TestCase):
                 self.assertLess(abs(float(xs)), 5000.0, f"Fallback tile X leaked: {xs}")
                 self.assertLess(abs(float(ys)), 5000.0, f"Fallback tile Y leaked: {ys}")
 
+    def test_tour_caddie_hazard_numbers_and_green_fmb_depth_strip(self) -> None:
+        geo, lidar, strat = _make_synthetic_18_hole_bundle()
+        # Par 4 (#1) relative Front/Mid/Back math from synthetic poly [-14..+14] (depth=28y) and target f=-1.5 -> +12 or +13y on
+        fmb_p4 = yb_cli.compute_green_fmb(geo["holes"]["1"], strat["holes"]["1"])
+        self.assertEqual(fmb_p4["depth_y"], 28)
+        self.assertEqual(fmb_p4["front"], "-14y")
+        self.assertEqual(fmb_p4["mid"], "0")
+        self.assertEqual(fmb_p4["back"], "+14y")
+        self.assertEqual(fmb_p4["target_on_y"], 12)  # round(-1.5 - (-14.0)) = round(12.5) = 12
+        self.assertIn("+12y ON", fmb_p4["note"])
+
+        # Par 3 (#6, card=175y, poly [-14..+14]) absolute Front/Mid/Back yardages
+        fmb_p3 = yb_cli.compute_green_fmb(geo["holes"]["6"], strat["holes"]["6"])
+        self.assertEqual(fmb_p3["front"], "161y")
+        self.assertEqual(fmb_p3["mid"], "175y")
+        self.assertEqual(fmb_p3["back"], "189y")
+        self.assertEqual(fmb_p3["depth_y"], 28)
+
+        # Custom multi-tee override on Par 3 (#15)
+        strat["holes"]["15"]["green_fmb"] = {
+            "front": "W110/B130",
+            "mid": "W126/B146",
+            "back": "W143/B163",
+            "note": "34y DEEP · SAFE +16y ON",
+        }
+        fmb_custom = yb_cli.compute_green_fmb(geo["holes"]["15"], strat["holes"]["15"])
+        self.assertEqual(fmb_custom["front"], "W110/B130")
+        self.assertEqual(fmb_custom["back"], "W143/B163")
+
+        # Valid hazard_numbers on #1 (Par 4) & #6 (Par 3)
+        strat["holes"]["1"]["hazard_numbers"] = [
+            ["carry", "L Bunker", "192y"],
+            ["runout", "R Sand", "248y"],
+            ["width", "FW @250y", "34y"],
+        ]
+        strat["holes"]["6"]["hazard_numbers"] = [
+            ["cover", "Front Lip", "163y"],
+            ["runout", "Back Cliff", "191y"],
+        ]
+        self.assertEqual(yb_cli.validate_strategy_config(strat), [])
+
+        # Invalid hazard_numbers kind, malformed length, and banned shorthand MUST fail validation!
+        bad_strat = json.loads(json.dumps(strat))
+        bad_strat["holes"]["2"]["hazard_numbers"] = [["bogus", "Pond", "180y"]]
+        bad_strat["holes"]["3"]["hazard_numbers"] = [["carry", "OnlyTwo"]]
+        bad_strat["holes"]["4"]["hazard_numbers"] = [["carry", "Open PS", "210y"]]
+        errs = yb_cli.validate_strategy_config(bad_strat)
+        self.assertTrue(any("Hole #2" in e and "hazard_numbers" in e for e in errs), errs)
+        self.assertTrue(any("Hole #3" in e and "hazard_numbers" in e for e in errs), errs)
+        self.assertTrue(any("Hole #4" in e and "Open PS" in e for e in errs), errs)
+
+        # Render full HTML and verify Tour Carry/Run-Out Cover Bar + Front/Mid/Back Strip + 1/3 Green Lines!
+        html_doc = yb_cli.render_yardage_book_html(geo, lidar, strat)
+        self.assertEqual(html_doc.count('<div class="phone-page'), 19)
+        self.assertEqual(html_doc.count('class="green-fmb-bar"'), 18)
+        self.assertEqual(html_doc.count('class="green-third-line"'), 36)  # 2 third-dividers per green x 18 holes
+        self.assertIn('class="tour-cover-bar"', html_doc)
+        self.assertIn("CARRY", html_doc)
+        self.assertIn("L Bunker", html_doc)
+        self.assertIn("192y", html_doc)
+        self.assertIn("RUNOUT", html_doc)
+        self.assertIn("R Sand", html_doc)
+        self.assertIn("248y", html_doc)
+        self.assertIn("W110/B130", html_doc)
+        self.assertIn("161y", html_doc)
+        self.assertIn("189y", html_doc)
+
 
 class TestCLIEndToEndAndSkillHygiene(unittest.TestCase):
     """End-to-end CLI subcommand tests and public-repo hygiene checks."""
