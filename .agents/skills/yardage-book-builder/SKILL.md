@@ -73,7 +73,7 @@ python3 tools/fetch_course_geo_lidar.py build-audits \
 
 Render both HTML files to PDF/images and visually inspect every hole before trusting your coordinates:
 
-1. **OB Satellite Audit (`ob_satellite_audit.html`):** Scan `±120y` left and right of all 18 holes for roads, houses, fences, ranges, or water boundaries. Mark every confirmed OB boundary with a black-and-white OB stake line (`spec["ob"]`) and configure trouble-side tee setup.
+1. **OB Satellite Audit (`ob_satellite_audit.html`):** Scan `±120y` left and right of all 18 holes for roads, houses, fences, ranges, or water boundaries — AND cross-check against OpenStreetMap `golf=hole` centerlines plus public `highway`/`building`/`power` features. **NEVER place an OB line where an adjacent golf hole sits on that side**, and anchor every verified OB line to its true GPS offset rather than an arbitrary margin. Mark every confirmed OB boundary with a black-and-white OB stake line (`spec["ob"]`) and configure trouble-side tee setup.
 2. **400%-Zoom Green Alignment Audit (`green_zoom_diagram_audit.html`):** Bright mowed aprons surrounding darker putting greens routinely fool 100%-zoom eyeballing. Verify every `green_xy` target dot sits strictly inside the true dark putting surface on the 5% coordinate grid, and confirm every `tee_xy` sits on the actual tee pad played.
 
 ### Step 4: Author Strategy Config Under Hard On-Course & UX Guardrails
@@ -87,6 +87,11 @@ Create `<workdir>/strategy.json` (schema in [references/strategy_schema.md](./re
 5. **Never Mark Safe Shaved Aprons as Red `DEAD`:** A closely mowed fairway apron short of a green is a high-percentage recovery, NOT a dead miss. Reserve red `DEAD` markers strictly for steep cliff runoffs, deep bunkers, OB, or water.
 6. **100% Plain English & High-Contrast Overlays:** Cryptic shorthand (`Open PS`, `R/Sc`, `Sc/Sand`, `GS Sand`) is strictly prohibited and automatically rejected by `render_yardage_book.py`. Use high-contrast purple target lines with white halos (`#9333EA`), real scaled 50% dispersion ovals, color-coded translucent miss zones (`🟢` stock, `⚡` hot open pine straw, `🟡` +1 club, `🟠` +1.5-2 clubs / front edge, `🔴` punch / OB), and a per-hole `IF YOU MISS` strip.
 7. **Balanced Scoring Modes (`ATTACK | SELECTIVE | MANAGE`):** Avoid overly timid par-protection when the data supports scoring. Mark `ATTACK` when the golfer's tee shot reliably leaves a tight scoring wedge (`<= ±5y` lateral dispersion) into a receptive LiDAR green, or on reachable par 5s with safe aprons. Mark `MANAGE` on true stroke-index, OB-guarded, or severe-cliff holes.
+8. **GPS-Exact Aerial Polygons, Unified Tee Frame & Tree-Canopy Clearance (Aerial-Only Courses):** When rendering on `z=18` Esri aerial maps (no official hole diagrams):
+   - Project **all** tees, aim/landing points, bunkers, water, and tree lines in **one unified primary-tee GPS frame** (never offset aim or hazard coordinates from an alternate tee pad, which shifts overlays sideways on doglegs/combo tees).
+   - Trace lakes/ponds (`water`) and bunkers (`orange`) directly from exact OpenStreetMap GPS polygon vertices filtered strictly to the active hole—never hand-typed rectangles.
+   - Trace flanking `WOODS` (`red`) polygons from real LiDAR canopy height (`HeightAboveGround >= 4.0m` un-dilated inner edge so polygons never bleed onto fairways or bunkers) or verified aerial tree edges, strictly enforcing `>= 22y` clearance from every neighboring hole's OSM centerline so a `WOODS` polygon never covers an adjacent hole's fairway.
+   - Lock dogleg aim/landing points to each hole's curved OSM fairway centerline and assert zero canopy collisions along the target line, landing zone, and pill labels before handoff.
 
 ### Step 5: Mandatory Performance-Coach Maker-Checker Gate
 
