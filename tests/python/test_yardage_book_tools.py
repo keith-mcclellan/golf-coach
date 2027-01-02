@@ -556,17 +556,32 @@ class TestYardageBookValidationAndRenderer(unittest.TestCase):
             strat_fs = json.loads(json.dumps(strat))
             strat_fs["carries_title"] = "Team Carries & 50% Spread"
             strat_fs["index_col2_hdr"] = "Who"
+            strat_fs["lidar_source_short"] = "0.6m County LiDAR"
+            strat_fs["rule0_text"] = "RULE 0: Winter air + elevation FIRST!"
+            strat_fs["miss_key_rows"] = [
+                ["kr-b", "kp-b", "WATER", "Avoid penalty water hazards!"],
+            ]
             strat_fs["club_carries"][1]["group"] = "partner"
             strat_fs["holes"]["4"]["stroke_hole"] = True
             strat_fs["holes"]["4"]["tee_badge_class"] = "p2"
             strat_fs["holes"]["4"]["tee_index_short"] = "P2·Dr"
             strat_fs["holes"]["4"]["tee_lbl"] = "P2 · TEE"
             strat_fs["holes"]["4"]["app_lbl"] = "P1 · 2ND"
+            strat_fs["holes"]["4"]["tee_marker"] = "B"
+            strat_fs["holes"]["4"]["alt_tee_xy"] = [50.0, 78.0]
+            strat_fs["holes"]["4"]["alt_tee_marker"] = "W"
+            strat_fs["holes"]["4"]["zones"].append(["water", [[10, 20], [20, 20], [20, 40], [10, 40]], "WATER", [15, 30], "L"])
             html_fallback = yb_cli.render_yardage_book_html(
                 geo, lidar, strat_fs, tiles_dir=tiles_dir, diagrams_dir=None
             )
             self.assertEqual(html_fallback.count('<div class="phone-page'), 19)
             self.assertIn("Team Carries &amp; 50% Spread", html_fallback)
+            self.assertIn("0.6m County LiDAR", html_fallback)
+            self.assertIn("RULE 0: Winter air + elevation FIRST!", html_fallback)
+            self.assertIn("Avoid penalty water hazards!", html_fallback)
+            self.assertIn(">B</text>", html_fallback)
+            self.assertIn(">W</text>", html_fallback)
+            self.assertIn("rgba(37,99,235,0.28)", html_fallback)
             self.assertIn("background:#FFFBEB; border-color:#F59E0B", html_fallback)
             self.assertIn("yb-p2", html_fallback)
             self.assertIn("P2·Dr", html_fallback)

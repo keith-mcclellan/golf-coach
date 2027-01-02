@@ -24,6 +24,7 @@ from pathlib import Path
 import statistics
 import struct
 import sys
+import time
 from typing import Any
 import urllib.parse
 import urllib.request
@@ -549,7 +550,7 @@ def fetch_course_tiles(geo: dict[str, Any], tiles_dir: Path) -> int:
         tx18, ty18 = latlon_to_merc_px(tlat, tlon, 18)
         gx18, gy18 = latlon_to_merc_px(glat, glon, 18)
         hole_m = math.hypot(gx18 - tx18, gy18 - ty18)
-        for tx, ty in tile_coords_for_rotated_box(cx18, cy18, 130.0 / y18, hole_m * 0.5 + 60.0 / y18, bearing):
+        for tx, ty in tile_coords_for_rotated_box(cx18, cy18, 190.0 / y18, hole_m * 0.5 + 85.0 / y18, bearing):
             needed.add((18, tx, ty))
 
         # z=19 6-inch aerial green inset (+/- 45y around green center)
@@ -573,9 +574,18 @@ def fetch_course_tiles(geo: dict[str, Any], tiles_dir: Path) -> int:
 
 
 def fetch_course_lidar(geo: dict[str, Any], out_path: Path, half_m_ground: float = 38.0, size: int = 76) -> dict[str, Any]:
-    """Fetch 1-meter USGS 3DEP Airborne LiDAR Float32 DEM grids for all 18 greens."""
-    out: dict[str, Any] = {"source": "USGS 3DEP 1m Airborne LiDAR (EPSG:3857)", "holes": {}}
+    """Fetch 1-meter USGS 3DEP Airborne LiDAR Float32 DEM grids for all 18 greens (with retry & resume)."""
+    if out_path.exists():
+        try:
+            out: dict[str, Any] = json.loads(out_path.read_text())
+        except Exception:
+            out = {"source": "USGS 3DEP 1m Airborne LiDAR (EPSG:3857)", "holes": {}}
+    else:
+        out = {"source": "USGS 3DEP 1m Airborne LiDAR (EPSG:3857)", "holes": {}}
+    out.setdefault("holes", {})
     for hn in sorted(int(k) for k in geo["holes"].keys()):
+        if str(hn) in out["holes"] and out["holes"][str(hn)].get("grid_m"):
+            continue
         h = geo["holes"][str(hn)]
         glat, glon = h["gc_latlon"]
         cos_lat = math.cos(math.radians(glat))
@@ -593,8 +603,18 @@ def fetch_course_lidar(geo: dict[str, Any], out_path: Path, half_m_ground: float
             "f": "image",
         })
         req = urllib.request.Request(f"{USGS_3DEP_URL}?{params}", headers={"User-Agent": USER_AGENT})
-        with urllib.request.urlopen(req, timeout=20) as resp:
-            tiff_bytes = resp.read()
+        tiff_bytes: bytes | None = None
+        last_err: Exception | None = None
+        for attempt in range(3):
+            try:
+                with urllib.request.urlopen(req, timeout=45) as resp:
+                    tiff_bytes = resp.read()
+                break
+            except Exception as exc:
+                last_err = exc
+                time.sleep(1.5 * (attempt + 1))
+        if tiff_bytes is None:
+            raise RuntimeError(f"USGS 3DEP LiDAR fetch failed on hole #{hn}: {last_err}") from last_err
         _, _, grid = parse_float32_tiff(tiff_bytes)
         vals = [v for row in grid for v in row if math.isfinite(v) and v > -100.0]
         vmin, vmax = min(vals), max(vals)
@@ -608,8 +628,8 @@ def fetch_course_lidar(geo: dict[str, Any], out_path: Path, half_m_ground: float
             "elev_range_ft": round((vmax - vmin) * M2FT, 2),
             "grid_m": [[round(v, 3) for v in row] for row in grid],
         }
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    out_path.write_text(json.dumps(out))
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(json.dumps(out))
     return out
 
 

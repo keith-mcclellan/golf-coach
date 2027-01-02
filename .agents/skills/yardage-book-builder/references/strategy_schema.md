@@ -90,7 +90,9 @@ Validated strictly by `validate_strategy_config()` before HTML/PDF rendering.
 | `edition_tag` | `string` | No | Cover badge text (default `"FINAL · LiDAR"`). |
 | `target_label` | `string` | No | Target score box on cover page. |
 | `pre_club_rule` | `string` | No | Optional HTML override for the Cover Page 3-Second Pre-Club Rule bar. |
-| `carries_title` / `carries_subtitle` | `string` | No | Optional Cover Page carry-grid header overrides (useful for Foursomes two-player tables). |
+| `rule0_text` / `miss_key_rows` / `map_legend_html` | `string` / `list` | No | Optional course-specific Cover Page miss-key rows (`[row_cls, pill_cls, pill_txt, html]`), Rule 0 banner, and map footer legend. |
+| `lidar_source_short` | `string` | No | Optional Cover Page LiDAR source badge (default `"1m USGS LiDAR"`, e.g. `"0.6m County LiDAR"`). |
+| `carries_title` / `carries_subtitle` | `string` | No | Optional Cover Page carry-grid header overrides (useful for Foursomes or outdoor weather tables). |
 | `index_col2_hdr` | `string` | No | Optional Cover Page Swipe Index 2nd column title (default `"Tee"`, e.g. `"Who"` in Foursomes). |
 | `club_dispersion_50` | `dict[str, [lat_y, dep_y]]` | Yes | Empirical 50% IQR half-width and half-depth (yards) for every club referenced by `tee_disp_club` or `app_disp_club`. |
 | `club_carries` | `list[object]` | Yes | Cover-page carry matrix entries (`{"club", "carry", "spread", "wide"?, "group"?: "partner"}`). |
@@ -118,7 +120,8 @@ Validated strictly by `validate_strategy_config()` before HTML/PDF rendering.
 | `green_target_label` | `string` | Yes | Short purple pill label on LiDAR green zoom (e.g. `"CENTER SHELF"`). |
 | `green_elev` | `string` | Yes | Header elevation cue on green zoom (e.g. `"Uphill +5y"`). |
 | `dead_arrows` | `list[[side, label]]` | No | Up to 2 red danger runoff arrows (`side`: `"short"\|"long"\|"left"\|"right"\|"short-left"\|"back-left"`). |
-| `zones` | `list[[style, pts, tag, tag_xy, side]]` | No | Translucent miss zones (`style`: `"yellow"\|"orange"\|"cap8"\|"hotps"\|"red"`; `pts`: list of `[x_pct, y_pct]`; `side`: `"L"\|"R"\|"C"`). |
+| `zones` | `list[[style, pts, tag, tag_xy, side]]` | No | Translucent miss/hazard zones (`style`: `"yellow"\|"orange"\|"cap8"\|"hotps"\|"water"\|"red"`; `pts`: list of `[x_pct, y_pct]`; `side`: `"L"\|"R"\|"C"`). |
+| `tee_marker` / `alt_tee_xy` / `alt_tee_marker` | `str`, `[x, y]`, `str` | No | Optional multi-tee markers (e.g., `"B"` / `"W"`) + `tee_marker_bg/fg/bd` and `alt_tee_bg/fg/bd` to plot two physical tee pads on the same map. |
 | `ob` | `[side, x_pct, y1_pct, y2_pct, label]` | No | Verified OB boundary line (`side`: `"L"\|"R"`, e.g. `["L", 16, 14, 88, "OB LEFT (ROAD)"]`). |
 | `ob_badge_y` | `number` | No | Optional vertical pixel placement for OB top badge (default `26.5`). |
 | `cut135_y` | `number` | No | Optional `y_pct` line marking the 135y Yellow/Orange rough/scrub transition. |

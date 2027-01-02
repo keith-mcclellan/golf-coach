@@ -54,6 +54,7 @@ ZONE_STYLE = {
     "orange": ("rgba(249,115,22,0.30)", "#C2410C", "3,2", "#FFEDD5", "#9A3412", "#EA580C"),
     "cap8":   ("rgba(234,88,12,0.35)",  "#9A3412", "2.5,1.5", "#EA580C", "#FFFFFF", "#7C2D12"),
     "hotps":  ("rgba(16,185,129,0.28)", "#047857", "2.5,1.5", "#047857", "#ECFDF5", "#34D399"),
+    "water":  ("rgba(37,99,235,0.28)",  "#1D4ED8", "2.5,1.5", "#DBEAFE", "#1E3A8A", "#2563EB"),
     "red":    ("url(#redHatch_{hn})",   "#DC2626", "none", "#FEE2E2", "#991B1B", "#DC2626"),
 }
 
@@ -156,6 +157,7 @@ def build_hole_svgs(
     tiles_dir: Path | None = None,
     diagrams_dir: Path | None = None,
     tee_short_label: str = "TEE",
+    map_legend_html: str | None = None,
 ) -> tuple[str, str]:
     """Build (main_hole_svg, lidar_green_zoom_svg) for hole `hn`."""
     par = int(hgeo["par"])
@@ -359,15 +361,38 @@ def build_hole_svgs(
     sx_c = tx - (sw * 0.5 + 11.0) if setup_side == "LEFT" else (tx + (sw * 0.5 + 11.0) if setup_side == "RIGHT" else tx)
     sy_c = ty if setup_side != "CENTER" else min(H - 24.5, ty + 14.5)
     sx_c = max(sw * 0.5 + 4.0, min(W - sw * 0.5 - 4.0, sx_c))
+    t_mark = html_lib.escape(str(spec.get("tee_marker", "T")))
+    t_bg = spec.get("tee_marker_bg", "#FFFFFF")
+    t_fg = spec.get("tee_marker_fg", "#163A2B")
+    t_bd = spec.get("tee_marker_bd", "#163A2B")
+    alt_tee_svg = ""
+    if spec.get("alt_tee_xy"):
+        atx, aty = pct_to_svg(*spec["alt_tee_xy"])
+        if math.hypot(atx - tx, aty - ty) >= 6.0:
+            amark = html_lib.escape(str(spec.get("alt_tee_marker", "W")))
+            abg = spec.get("alt_tee_bg", "#FFFFFF")
+            afg = spec.get("alt_tee_fg", "#163A2B")
+            abd = spec.get("alt_tee_bd", "#163A2B")
+            alt_tee_svg = (
+                f'    <circle cx="{atx:.1f}" cy="{aty:.1f}" r="6.2" fill="{abg}" stroke="{abd}" stroke-width="1.8" />'
+                f'    <text x="{atx:.1f}" y="{aty + 2.2:.1f}" text-anchor="middle" font-size="6.8" font-weight="900" fill="{afg}">{amark}</text>'
+            )
     overlays.append(
         f'    <circle cx="{gx:.1f}" cy="{gy:.1f}" r="4.8" fill="rgba(147,51,234,0.34)" stroke="#FFFFFF" stroke-width="1.8" />'
         f'    <circle cx="{gx:.1f}" cy="{gy:.1f}" r="2.0" fill="#9333EA" stroke="#FFFFFF" stroke-width="0.8" />'
         f'    <circle cx="{dx:.1f}" cy="{dy:.1f}" r="5.2" fill="#DC2626" stroke="#FFFFFF" stroke-width="1.2" />'
         f'    <text x="{dx:.1f}" y="{dy + 2.4:.1f}" text-anchor="middle" font-size="7.4" font-weight="900" fill="#FFFFFF">&times;</text>'
-        f'    <circle cx="{tx:.1f}" cy="{ty:.1f}" r="7.2" fill="#FFFFFF" stroke="#163A2B" stroke-width="2.1" />'
-        f'    <text x="{tx:.1f}" y="{ty + 2.6:.1f}" text-anchor="middle" font-size="7.8" font-weight="900" fill="#163A2B">T</text>'
+        f'{alt_tee_svg}'
+        f'    <circle cx="{tx:.1f}" cy="{ty:.1f}" r="7.2" fill="{t_bg}" stroke="{t_bd}" stroke-width="2.1" />'
+        f'    <text x="{tx:.1f}" y="{ty + 2.6:.1f}" text-anchor="middle" font-size="7.8" font-weight="900" fill="{t_fg}">{t_mark}</text>'
         f'    <rect x="{sx_c - sw * 0.5:.1f}" y="{sy_c - 5.6:.1f}" width="{sw:.1f}" height="11.2" rx="2.6" fill="#581C87" stroke="#E9D5FF" stroke-width="0.8" />'
         f'    <text x="{sx_c:.1f}" y="{sy_c + 2.0:.1f}" text-anchor="middle" font-size="5.7" font-weight="800" fill="#FFFFFF">{setup_txt}</text>'
+    )
+    legend_svg = map_legend_html or (
+        '<tspan fill="#E9D5FF">&#9476; Aim</tspan> &middot; <tspan fill="#7DD3FC">&#9644; Flight</tspan> '
+        '&middot; <tspan fill="#86EFAC">&#9711; 50% Real</tspan> &middot; <tspan fill="#FFFFFF">&#9479; OB</tspan> '
+        '&middot; <tspan fill="#FDE047">&#9632; +1</tspan> &middot; <tspan fill="#FDBA74">&#9632; +1.5–2</tspan> '
+        '&middot; <tspan fill="#FCA5A5">&#9632; Punch</tspan>'
     )
 
     main_svg = f"""<svg viewBox="0 0 {W:.0f} {H:.0f}" class="hole-map-svg" xmlns="http://www.w3.org/2000/svg">
@@ -400,7 +425,7 @@ def build_hole_svgs(
     <text x="6" y="11.5" font-size="6.7" font-weight="800" fill="#F2D98B">{html_lib.escape(tee_short_label)} ({html_lib.escape(spec['tm_range'])})</text>
     <text x="{W - 6:.1f}" y="11.5" text-anchor="end" font-size="6.3" font-weight="700" fill="#E5EFE9">{html_lib.escape(spec['elev_pill'])}</text>
     <text x="{W * 0.5:.1f}" y="{H - 5.5:.1f}" text-anchor="middle" font-size="5.8" font-weight="800" fill="#E5EFE9">
-      <tspan fill="#E9D5FF">&#9476; Aim</tspan> &middot; <tspan fill="#7DD3FC">&#9644; Flight</tspan> &middot; <tspan fill="#86EFAC">&#9711; 50% Real</tspan> &middot; <tspan fill="#FFFFFF">&#9479; OB</tspan> &middot; <tspan fill="#FDE047">&#9632; +1</tspan> &middot; <tspan fill="#FDBA74">&#9632; +1.5–2</tspan> &middot; <tspan fill="#FCA5A5">&#9632; Punch</tspan>
+      {legend_svg}
     </text>
   </g>
   <rect x="0.5" y="0.5" width="{W - 1:.0f}" height="{H - 1:.0f}" rx="4" fill="none" stroke="#163A2B" stroke-width="1.2" />
@@ -631,6 +656,7 @@ def render_yardage_book_html(
             )
         return "\n".join(out)
 
+    map_legend_html = strategy.get("map_legend_html")
     hole_pages = []
     for hn in range(1, 19):
         hgeo = geo["holes"][str(hn)]
@@ -638,7 +664,8 @@ def render_yardage_book_html(
         spec = holes[str(hn)]
         main_svg, green_svg = build_hole_svgs(
             hn, hgeo, glidar, spec, club_disp,
-            tiles_dir=tiles_dir, diagrams_dir=diagrams_dir, tee_short_label=tee_short_label,
+            tiles_dir=tiles_dir, diagrams_dir=diagrams_dir,
+            tee_short_label=tee_short_label, map_legend_html=map_legend_html,
         )
         badge_cls = {"ATTACK": "b-attack", "SELECTIVE": "b-selective", "MANAGE": "b-manage"}[spec["mode"]]
         tbc = spec.get("tee_badge_class")
@@ -702,6 +729,22 @@ def render_yardage_book_html(
     carries_title = html_lib.escape(strategy.get("carries_title", "True On-Course Carries & Real 50% Dispersion"))
     carries_sub = html_lib.escape(strategy.get("carries_subtitle", "Med Carry (±Width)"))
     idx_col2_hdr = html_lib.escape(strategy.get("index_col2_hdr", "Tee"))
+    lidar_source_short = html_lib.escape(strategy.get("lidar_source_short", "1m USGS LiDAR"))
+    rule0_text = strategy.get(
+        "rule0_text",
+        "RULE 0: Apply the hole's &uarr;/&darr; elevation FIRST, then follow the map color!",
+    )
+    default_key_rows = [
+        ("kr-g", "kp-g", "🟢 FAIRWAY", "<strong>STOCK CLUB</strong> &mdash; play exact on-course carry below. (Purple dashed line = fairway target angled AWAY from OB!)"),
+        ("kr-h", "kp-h", "⚡ PINE STRAW", "<strong>Open Pine Straw (No Branches) = HOT!</strong> Wedges/<code>9i</code> = <strong>STOCK</strong> &middot; Mid-irons+ = <strong>-1 CLUB</strong> (+12y roll)."),
+        ("kr-y", "kp-y", "🟡 +1 CLUB", "<strong>Rough (&le;155y) &amp; Short Scrub (&le;135y plays)</strong> &middot; Par-3 Safe Fairway Apron."),
+        ("kr-o", "kp-o", "🟠 +1.5–2", "<strong>Deep Scrub (&gt;135y) &amp; Fairway Sand &rarr; FRONT EDGE</strong> (Back cliffs: <strong>CAP / APRON!</strong>). Greenside Sand = <strong>1.6&times;</strong>."),
+        ("kr-r", "kp-r", "🔴 PUNCH / OB", "<strong>Trees = 1-shot punch</strong> &middot; <strong>Black/White Line = OUT OF BOUNDS</strong> (tee setup angles AWAY!)."),
+    ]
+    key_rows_html = "\n    ".join(
+        f'<div class="key-row {rc}"><span class="k-pill {pc}">{pt}</span><div>{bh}</div></div>'
+        for rc, pc, pt, bh in strategy.get("miss_key_rows", default_key_rows)
+    )
 
     pre_club_rule = strategy.get(
         "pre_club_rule",
@@ -738,12 +781,14 @@ def render_yardage_book_html(
   .kr-h {{ background: #D1FAE5; border-color: #059669; }}
   .kr-y {{ background: #FEFCE8; border-color: #EAB308; }}
   .kr-o {{ background: #FFF7ED; border-color: #F97316; }}
+  .kr-b {{ background: #EFF6FF; border-color: #3B82F6; }}
   .kr-r {{ background: #FEF2F2; border-color: #EF4444; }}
   .k-pill {{ display: inline-block; text-align: center; font-size: 6.5px; font-weight: 900; padding: 2px 3.5px; border-radius: 3px; }}
   .kp-g {{ background: #15803D; color: #FFFFFF; }}
   .kp-h {{ background: #047857; color: #FEF08A; }}
   .kp-y {{ background: #EAB308; color: #1C1917; }}
   .kp-o {{ background: #EA580C; color: #FFFFFF; }}
+  .kp-b {{ background: #1D4ED8; color: #FFFFFF; }}
   .kp-r {{ background: #DC2626; color: #FFFFFF; }}
   .club-grid {{ display: grid; grid-template-columns: repeat(6, 1fr); gap: 2.8px; margin-bottom: 5.5px; }}
   .cg-cell {{ border: 1px solid #CFDAD4; border-radius: 3.5px; background: #F6FAF8; text-align: center; padding: 2.6px 2px; }}
@@ -803,6 +848,7 @@ def render_yardage_book_html(
   .mc-y {{ color: #854D0E; font-weight: 800; }}
   .mc-o {{ color: #C2410C; font-weight: 800; }}
   .mc-h {{ color: #047857; font-weight: 800; }}
+  .mc-b {{ color: #1D4ED8; font-weight: 800; }}
   .mc-r {{ color: #B91C1C; font-weight: 800; }}
   .page-footer {{ margin-top: 3.5px; padding-top: 2.8px; border-top: 1px solid #E0E6E3; font-size: 6.6px; color: #6B7A73; display: flex; justify-content: space-between; }}
 </style>
@@ -817,18 +863,14 @@ def render_yardage_book_html(
     <div class="hero-sub">{html_lib.escape(player_label)} &middot; {html_lib.escape(tee_label)} &middot; {len(atk_list)} Atk &middot; {sel_count} Sel &middot; {mng_count} Mng</div>
     <div class="hero-stats">
       <div><span class="hs-l">Target</span><span class="hs-v">{html_lib.escape(target_label)}</span></div>
-      <div><span class="hs-l">Green Maps</span><span class="hs-v">1m USGS LiDAR</span></div>
+      <div><span class="hs-l">Green Maps</span><span class="hs-v">{lidar_source_short}</span></div>
       <div><span class="hs-l">Attack Holes ({len(atk_list)})</span><span class="hs-v">{html_lib.escape(' '.join(atk_list) or 'None')}</span></div>
     </div>
   </div>
   <h2>On-Map Color-Coded Miss Key <span class="sub">Plain English &middot; OB-Audited</span></h2>
-  <div class="rule0">RULE 0: Apply the hole's &uarr;/&darr; elevation FIRST, then follow the map color!</div>
+  <div class="rule0">{rule0_text}</div>
   <div class="key-stack">
-    <div class="key-row kr-g"><span class="k-pill kp-g">🟢 FAIRWAY</span><div><strong>STOCK CLUB</strong> &mdash; play exact on-course carry below. (Purple dashed line = fairway target angled AWAY from OB!)</div></div>
-    <div class="key-row kr-h"><span class="k-pill kp-h">⚡ PINE STRAW</span><div><strong>Open Pine Straw (No Branches) = HOT!</strong> Wedges/<code>9i</code> = <strong>STOCK</strong> &middot; Mid-irons+ = <strong>-1 CLUB</strong> (+12y roll).</div></div>
-    <div class="key-row kr-y"><span class="k-pill kp-y">🟡 +1 CLUB</span><div><strong>Rough (&le;155y) &amp; Short Scrub (&le;135y plays)</strong> &middot; Par-3 Safe Fairway Apron.</div></div>
-    <div class="key-row kr-o"><span class="k-pill kp-o">🟠 +1.5–2</span><div><strong>Deep Scrub (&gt;135y) &amp; Fairway Sand &rarr; FRONT EDGE</strong> (Back cliffs: <strong>CAP / APRON!</strong>). Greenside Sand = <strong>1.6&times;</strong>.</div></div>
-    <div class="key-row kr-r"><span class="k-pill kp-r">🔴 PUNCH / OB</span><div><strong>Trees = 1-shot punch</strong> &middot; <strong>Black/White Line = OUT OF BOUNDS</strong> (tee setup angles AWAY!).</div></div>
+    {key_rows_html}
   </div>
   <h2>{carries_title} <span class="sub">{carries_sub}</span></h2>
   <div class="club-grid">{"".join(carry_cells)}</div>
