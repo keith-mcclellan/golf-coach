@@ -552,11 +552,27 @@ class TestYardageBookValidationAndRenderer(unittest.TestCase):
                 self.assertLess(abs(float(xs)), 5000.0, f"Raw huge tile X leaked: {xs}")
                 self.assertLess(abs(float(ys)), 5000.0, f"Raw huge tile Y leaked: {ys}")
 
-            # 2) Aerial z=18 fallback mode (no diagrams_dir)
+            # 2) Aerial z=18 fallback mode (no diagrams_dir) + Foursomes optional hooks
+            strat_fs = json.loads(json.dumps(strat))
+            strat_fs["carries_title"] = "Team Carries & 50% Spread"
+            strat_fs["index_col2_hdr"] = "Who"
+            strat_fs["club_carries"][1]["group"] = "partner"
+            strat_fs["holes"]["4"]["stroke_hole"] = True
+            strat_fs["holes"]["4"]["tee_badge_class"] = "p2"
+            strat_fs["holes"]["4"]["tee_index_short"] = "P2·Dr"
+            strat_fs["holes"]["4"]["tee_lbl"] = "P2 · TEE"
+            strat_fs["holes"]["4"]["app_lbl"] = "P1 · 2ND"
             html_fallback = yb_cli.render_yardage_book_html(
-                geo, lidar, strat, tiles_dir=tiles_dir, diagrams_dir=None
+                geo, lidar, strat_fs, tiles_dir=tiles_dir, diagrams_dir=None
             )
             self.assertEqual(html_fallback.count('<div class="phone-page'), 19)
+            self.assertIn("Team Carries &amp; 50% Spread", html_fallback)
+            self.assertIn("background:#FFFBEB; border-color:#F59E0B", html_fallback)
+            self.assertIn("yb-p2", html_fallback)
+            self.assertIn("P2·Dr", html_fallback)
+            self.assertIn("P2 · TEE", html_fallback)
+            self.assertIn("P1 · 2ND", html_fallback)
+            self.assertIn("yb-star", html_fallback)
             self.assertIn(str(tiles_dir / "18"), html_fallback)
             fb_coords = re.findall(r'<image[^>]*\sx="([^"]+)"\s+y="([^"]+)"', html_fallback)
             self.assertGreater(len(fb_coords), 30)

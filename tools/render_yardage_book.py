@@ -599,9 +599,16 @@ def render_yardage_book_html(
     # Club carry grid cells
     carry_cells = []
     for item in strategy["club_carries"]:
-        span = ' style="grid-column: span 2; background:#EEF6FB; border-color:#93C5FD;"' if item.get("wide") else ""
+        styles = []
+        if item.get("wide"):
+            styles.append("grid-column: span 2")
+        if item.get("group") == "partner":
+            styles.append("background:#FFFBEB; border-color:#F59E0B")
+        elif item.get("wide"):
+            styles.append("background:#EEF6FB; border-color:#93C5FD")
+        style_attr = f' style="{"; ".join(styles)};"' if styles else ""
         carry_cells.append(
-            f'<div class="cg-cell"{span}><span class="cg-c">{html_lib.escape(item["club"])}</span>'
+            f'<div class="cg-cell"{style_attr}><span class="cg-c">{html_lib.escape(item["club"])}</span>'
             f'<span class="cg-y">{html_lib.escape(item["carry"])}</span>'
             f'<span class="cg-t">{html_lib.escape(item["spread"])}</span></div>'
         )
@@ -611,11 +618,14 @@ def render_yardage_book_html(
         for hn in h_range:
             s = holes[str(hn)]
             dot_cls = {"ATTACK": "d-atk", "SELECTIVE": "d-sel", "MANAGE": "d-mng"}[s["mode"]]
-            tshort = "Dr" if s["tee_club"] == "Driver" else s["tee_club"].replace(" LOCK", "")
+            tshort = s.get("tee_index_short") or (
+                "Dr" if s["tee_club"] == "Driver" else s["tee_club"].replace(" LOCK", "")
+            )
             setup_short = {"LEFT": "Left", "CENTER": "Ctr", "RIGHT": "Right"}[s["tee_setup"]]
             idx_key = s.get("index_key") or s.get("elev_pill", "Flat")[:11]
+            star = "<span class='star-h'>&#9733;</span>" if s.get("stroke_hole") else ""
             out.append(
-                f"<tr><td class='c'><span class='dot {dot_cls}'></span><strong>#{hn}</strong></td>"
+                f"<tr><td class='c'><span class='dot {dot_cls}'></span><strong>#{hn}</strong>{star}</td>"
                 f"<td class='c'><code>{html_lib.escape(tshort)}</code></td><td class='c st-c'>{setup_short}</td>"
                 f"<td class='c el-c'>{html_lib.escape(idx_key)}</td><td class='c pg-c'>p{hn + 1}</td></tr>"
             )
@@ -631,14 +641,21 @@ def render_yardage_book_html(
             tiles_dir=tiles_dir, diagrams_dir=diagrams_dir, tee_short_label=tee_short_label,
         )
         badge_cls = {"ATTACK": "b-attack", "SELECTIVE": "b-selective", "MANAGE": "b-manage"}[spec["mode"]]
-        club_cls = "yb-dr" if spec["tee_club"] == "Driver" else "yb-iron"
+        tbc = spec.get("tee_badge_class")
+        if tbc in ("dr", "iron", "p1", "p2"):
+            club_cls = f"yb-{tbc}"
+        else:
+            club_cls = "yb-dr" if spec["tee_club"] == "Driver" else "yb-iron"
         nine_lbl = "Front 9" if hn <= 9 else "Back 9"
+        star_hdr = " <span class='yb-star'>&#9733;</span>" if spec.get("stroke_hole") else ""
+        tee_lbl = html_lib.escape(spec.get("tee_lbl", "TEE SHOT"))
+        app_lbl = html_lib.escape(spec.get("app_lbl", "APPROACH"))
         hole_pages.append(f"""
 <div class="phone-page">
   <div class="yb-hole">
     <div class="yb-hdr">
       <div class="yb-hdr-left">
-        <span class="yb-num">#{hn}</span>
+        <span class="yb-num">#{hn}{star_hdr}</span>
         <span class="yb-par">P{hgeo['par']} &middot; {html_lib.escape(spec['tm_range'])} &middot; SI {spec['si']}</span>
       </div>
       <div class="yb-hdr-right">
@@ -656,13 +673,13 @@ def render_yardage_book_html(
       <div class="yb-notes-col">
         <div class="yb-note">
           <div class="note-hdr-row">
-            <span class="yb-lbl lbl-tee">TEE SHOT</span>
+            <span class="yb-lbl lbl-tee">{tee_lbl}</span>
             <span class="setup-pill">TEE BOX: {spec['tee_setup']}</span>
           </div>
           <p>{spec['tee_note']}</p>
         </div>
         <div class="yb-note">
-          <span class="yb-lbl lbl-app">APPROACH</span>
+          <span class="yb-lbl lbl-app">{app_lbl}</span>
           <p>{spec['app_note']}</p>
         </div>
         <div class="yb-note yb-note-dead">
@@ -681,6 +698,10 @@ def render_yardage_book_html(
     <span>{nine_lbl} &middot; Hole #{hn} &middot; {hn + 1}/{total_pages}</span>
   </div>
 </div>""")
+
+    carries_title = html_lib.escape(strategy.get("carries_title", "True On-Course Carries & Real 50% Dispersion"))
+    carries_sub = html_lib.escape(strategy.get("carries_subtitle", "Med Carry (±Width)"))
+    idx_col2_hdr = html_lib.escape(strategy.get("index_col2_hdr", "Tee"))
 
     pre_club_rule = strategy.get(
         "pre_club_rule",
@@ -757,6 +778,10 @@ def render_yardage_book_html(
   .yb-who {{ font-size: 6.6px; font-weight: 800; padding: 1.5px 4.2px; border-radius: 3px; white-space: nowrap; }}
   .yb-dr {{ background: #1D4E89; color: #FFFFFF; border: 1px solid #90CAF9; }}
   .yb-iron {{ background: #5C472B; color: #FFFFFF; border: 1px solid #E5C878; }}
+  .yb-p1 {{ background: #1D4E89; color: #FFFFFF; border: 1px solid #90CAF9; }}
+  .yb-p2 {{ background: #78350F; color: #FEF3C7; border: 1px solid #FBBF24; }}
+  .yb-star {{ color: #FDE047; font-size: 10.5px; vertical-align: top; }}
+  .star-h {{ color: #B45309; font-size: 6.5px; margin-left: 1px; font-weight: 900; }}
   .yb-map-wrap {{ width: 100%; line-height: 0; }}
   .hole-map-svg {{ width: 100%; height: auto; display: block; border-radius: 4px; }}
   .yb-bottom {{ display: grid; grid-template-columns: 126px 1fr; gap: 5px; align-items: stretch; }}
@@ -805,12 +830,12 @@ def render_yardage_book_html(
     <div class="key-row kr-o"><span class="k-pill kp-o">🟠 +1.5–2</span><div><strong>Deep Scrub (&gt;135y) &amp; Fairway Sand &rarr; FRONT EDGE</strong> (Back cliffs: <strong>CAP / APRON!</strong>). Greenside Sand = <strong>1.6&times;</strong>.</div></div>
     <div class="key-row kr-r"><span class="k-pill kp-r">🔴 PUNCH / OB</span><div><strong>Trees = 1-shot punch</strong> &middot; <strong>Black/White Line = OUT OF BOUNDS</strong> (tee setup angles AWAY!).</div></div>
   </div>
-  <h2>True On-Course Carries &amp; Real 50% Dispersion <span class="sub">Med Carry (&plusmn;Width)</span></h2>
+  <h2>{carries_title} <span class="sub">{carries_sub}</span></h2>
   <div class="club-grid">{"".join(carry_cells)}</div>
   <h2>18-Hole Swipe Index <span class="sub"><span class="dot d-atk"></span>Atk &nbsp;<span class="dot d-sel"></span>Sel &nbsp;<span class="dot d-mng"></span>Mng &middot; OB-Safe Tee Setup</span></h2>
   <div class="idx-2col">
-    <table class="idx-tbl"><thead><tr><th>#</th><th>Tee</th><th>Setup</th><th>OB / Elev</th><th>Pg</th></tr></thead><tbody>{idx_rows(range(1, 10))}</tbody></table>
-    <table class="idx-tbl"><thead><tr><th>#</th><th>Tee</th><th>Setup</th><th>OB / Elev</th><th>Pg</th></tr></thead><tbody>{idx_rows(range(10, 19))}</tbody></table>
+    <table class="idx-tbl"><thead><tr><th>#</th><th>{idx_col2_hdr}</th><th>Setup</th><th>OB / Elev</th><th>Pg</th></tr></thead><tbody>{idx_rows(range(1, 10))}</tbody></table>
+    <table class="idx-tbl"><thead><tr><th>#</th><th>{idx_col2_hdr}</th><th>Setup</th><th>OB / Elev</th><th>Pg</th></tr></thead><tbody>{idx_rows(range(10, 19))}</tbody></table>
   </div>
   <div class="sim-bar">{pre_club_rule}</div>
   <div class="page-footer">

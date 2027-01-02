@@ -90,8 +90,10 @@ Validated strictly by `validate_strategy_config()` before HTML/PDF rendering.
 | `edition_tag` | `string` | No | Cover badge text (default `"FINAL · LiDAR"`). |
 | `target_label` | `string` | No | Target score box on cover page. |
 | `pre_club_rule` | `string` | No | Optional HTML override for the Cover Page 3-Second Pre-Club Rule bar. |
+| `carries_title` / `carries_subtitle` | `string` | No | Optional Cover Page carry-grid header overrides (useful for Foursomes two-player tables). |
+| `index_col2_hdr` | `string` | No | Optional Cover Page Swipe Index 2nd column title (default `"Tee"`, e.g. `"Who"` in Foursomes). |
 | `club_dispersion_50` | `dict[str, [lat_y, dep_y]]` | Yes | Empirical 50% IQR half-width and half-depth (yards) for every club referenced by `tee_disp_club` or `app_disp_club`. |
-| `club_carries` | `list[object]` | Yes | Cover-page carry matrix entries (`{"club", "carry", "spread", "wide"?}`). |
+| `club_carries` | `list[object]` | Yes | Cover-page carry matrix entries (`{"club", "carry", "spread", "wide"?, "group"?: "partner"}`). |
 | `holes` | `dict["1".."18", object]` | Yes | Per-hole strategy definitions for all 18 holes. |
 
 ### Per-Hole Fields (`holes["1"]` .. `holes["18"]`)
